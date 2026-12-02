@@ -13,9 +13,9 @@ from PySide6.QtGui import (
     QAction, QActionGroup, QColor, QFontDatabase, QIcon, QKeySequence, QPainter, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
-    QSizePolicy, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QBoxLayout, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QSizePolicy, QStyle, QStyleOptionButton, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import APP_NAME, __version__
@@ -59,19 +59,19 @@ QLabel[role="saturated"] {
   color: #f0a1a8; background: #3c2023; border: 1px solid #8a4c55;
   border-radius: 6px; font-weight: 600; padding: 3px 8px;
 }
-QPushButton, QLineEdit, QComboBox, QAbstractSpinBox {
+QPushButton, QToolButton, QLineEdit, QComboBox, QAbstractSpinBox {
   border: 1px solid #3a4652; border-radius: 7px; padding: 5px 8px;
   min-height: 21px; background: #232a32; selection-background-color: #8db8e3;
   selection-color: #12161b;
 }
-QPushButton { padding: 5px 9px; }
-QPushButton:hover { background: #293746; border-color: #74879a; }
-QPushButton:pressed { background: #344556; }
-QPushButton:checked { background: #1e2c3a; border-color: #8db8e3; color: #a9cbed; }
-QPushButton:disabled, QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled {
+QPushButton, QToolButton { padding: 5px 9px; }
+QPushButton:hover, QToolButton:hover { background: #293746; border-color: #74879a; }
+QPushButton:pressed, QToolButton:pressed { background: #344556; }
+QPushButton:checked, QToolButton:checked { background: #1e2c3a; border-color: #8db8e3; color: #a9cbed; }
+QPushButton:disabled, QToolButton:disabled, QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled {
   background: #1a1f26; color: #818b96; border-color: #2b333c;
 }
-QPushButton:focus, QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {
+QPushButton:focus, QToolButton:focus, QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {
   border-color: #8db8e3;
 }
 QAbstractSpinBox QLineEdit { border: none; background: transparent; padding: 0; min-height: 0; }
@@ -157,6 +157,31 @@ def row(*widgets):
     for widget in widgets:
         layout.addWidget(widget)
     return layout
+
+
+class SpectrumToolbar(QWidget):
+    def __init__(self, capture_buttons, display_buttons):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.capture = row(*capture_buttons)
+        self.display = row(*display_buttons)
+        self.capture.addStretch()
+        self.display.insertStretch(0)
+        self.layout_box = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self.layout_box.setContentsMargins(0, 0, 0, 0)
+        self.layout_box.setSpacing(7)
+        self.layout_box.addLayout(self.capture, 1)
+        self.layout_box.addLayout(self.display)
+
+    def resizeEvent(self, event):
+        needed = self.capture.minimumSize().width() + self.display.minimumSize().width() + self.layout_box.spacing()
+        direction = (
+            QBoxLayout.Direction.LeftToRight if event.size().width() >= needed else QBoxLayout.Direction.TopToBottom
+        )
+        if self.layout_box.direction() != direction:
+            self.layout_box.setDirection(direction)
+            self.updateGeometry()
+        super().resizeEvent(event)
 
 
 def update_role(widget, role):
@@ -481,8 +506,6 @@ class SpectrumWindow(QMainWindow):
         header.addLayout(live_area)
         layout.addLayout(header)
 
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(7)
         self.live_button = QPushButton("Resume")
         self.live_button.setToolTip("Pause on the last displayed trace or resume acquiring live spectra.")
         self.live_button.setIcon(action_icon("play"))
@@ -495,23 +518,15 @@ class SpectrumWindow(QMainWindow):
         self.repeat_button.setIcon(action_icon("repeat"))
         self.repeat_button.setToolTip("Arm a series. Start it from the Save spectra panel.")
         self.repeat_button.clicked.connect(self._arm_repeat)
-        for button in (self.live_button, self.save_button, self.repeat_button):
-            toolbar.addWidget(button)
-        toolbar.addStretch()
         self.auto_y_button = QPushButton("Auto Y")
         self.auto_y_button.setCheckable(True)
-        self.auto_y_button.setToolTip("Fit the vertical scale to each new spectrum within the visible wavelength range.")
+        self.auto_y_button.setToolTip("Fit the vertical scale to each new spectrum in the current wavelength window.")
         self.fit_y_button = QPushButton("Fit Y")
         self.fit_y_button.setIcon(action_icon("fit_y"))
-        self.fit_y_button.setToolTip("Fit counts within the visible wavelength range.")
+        self.fit_y_button.setToolTip("Fit counts in the current wavelength window.")
         self.fit_both_button = QPushButton("Fit X/Y")
         self.fit_both_button.setIcon(action_icon("fit_both"))
         self.fit_both_button.setToolTip("Restore the wavelength range selected in View and fit counts within it.")
-        toolbar.addWidget(self.auto_y_button)
-        toolbar.addWidget(self.fit_y_button)
-        toolbar.addWidget(self.fit_both_button)
-        layout.addLayout(toolbar)
-
         plot_frame = QFrame()
         plot_frame.setObjectName("plotFrame")
         plot_layout = QVBoxLayout(plot_frame)
@@ -519,6 +534,21 @@ class SpectrumWindow(QMainWindow):
         self.plot = SpectrumPlot()
         self.plot.set_wavelength_bounds(self.range_mode)
         self.plot.setToolTip("Scroll to zoom, drag to pan, double-click to fit, or right-click for plot tools.")
+
+        self.full_scale_action = self.plot.full_scale_action
+        self.full_scale_button = QToolButton()
+        self.full_scale_button.setDefaultAction(self.full_scale_action)
+        self.full_scale_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.full_scale_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.display_button = QPushButton("Display")
+        self.display_button.setToolTip("Change the spectrum colors.")
+        self.display_menu = QMenu(self.display_button)
+        self.display_menu.setToolTipsVisible(True)
+        self.display_button.setMenu(self.display_menu)
+        layout.addWidget(SpectrumToolbar(
+            (self.live_button, self.save_button, self.repeat_button),
+            (self.auto_y_button, self.fit_y_button, self.fit_both_button, self.full_scale_button, self.display_button),
+        ))
         plot_layout.addWidget(self.plot)
         layout.addWidget(plot_frame, 1)
         self.fit_y_button.clicked.connect(self.plot.fit_y)
@@ -574,9 +604,10 @@ class SpectrumWindow(QMainWindow):
         view = self.menuBar().addMenu("&View")
         view.setToolTipsVisible(True)
         self.live_action = self._add_action(view, "Pause or resume live view", self._toggle_live, "Space")
-        self.fit_y_action = self._add_action(view, "Fit Y in visible range", self.plot.fit_y, "Y")
+        self.fit_y_action = self._add_action(view, "Fit Y in current wavelength window", self.plot.fit_y, "Y")
         self.fit_both_action = self._add_action(view, "Fit X and Y", self.plot.fit_both, "Home")
         view.addAction(self.plot.auto_scale_y_action)
+        view.addAction(self.full_scale_action)
         wavelengths = view.addMenu("Wavelength range")
         wavelengths.setToolTipsVisible(True)
         self.range_group = QActionGroup(self)
@@ -590,13 +621,19 @@ class SpectrumWindow(QMainWindow):
             self.range_group.addAction(action)
             action.setChecked(mode == self.range_mode)
         self.range_actions["auto"].setToolTip("Use documented spectral channels and supported dark-derived limits.")
-        self.range_actions["manual"].setToolTip("Enter the lower and upper visible wavelengths in nanometers.")
+        self.range_actions["manual"].setToolTip("Enter the lower and upper wavelengths to display in nanometers.")
         self.range_actions["full"].setToolTip("Show all returned channels, including detector edges and padding.")
+        self.trace_color_action = QAction("Color trace by wavelength", self)
+        self.trace_color_action.setCheckable(True)
+        self.trace_color_action.setToolTip("Color the current trace with approximate hues for 380–780 nm.")
+        self.trace_color_action.toggled.connect(self.plot.set_trace_wavelength_colors)
         self.color_action = QAction("Wavelength color guide", self)
         self.color_action.setCheckable(True)
         self.color_action.setToolTip("Show an approximate color strip for visible wavelengths at the base of the plot.")
         self.color_action.toggled.connect(self.plot.set_wavelength_colors)
-        view.addAction(self.color_action)
+        for action in (self.trace_color_action, self.color_action):
+            self.display_menu.addAction(action)
+            view.addAction(action)
         view.addAction(self.plot.show_pixel_triangles_action)
         devices = self.menuBar().addMenu("&Instrument")
         devices.setToolTipsVisible(True)
@@ -795,7 +832,7 @@ class SpectrumWindow(QMainWindow):
             return
         previous = self.plot.latest
         self.plot.show_frame(frame)
-        if previous is not None and (
+        if previous is not None and not self.plot.full_scale_active and (
             previous.integration_us != frame.integration_us
             or (previous.corrected_counts is None) != (frame.corrected_counts is None)
         ):
@@ -825,7 +862,7 @@ class SpectrumWindow(QMainWindow):
             f"{format_number(saturated)} readout channels reached the backend’s "
             f"{format_quantity(frame.info.max_counts, 'raw counts')} threshold in "
             f"{frame.saturated_scans} of {frame.scans_to_average} scans. "
-            "Red highlights those channels on the displayed trace."
+            "Saturation highlights mark those channels on the displayed trace."
         )
         self.saturation_status.show()
 
@@ -1058,12 +1095,13 @@ class SpectrumWindow(QMainWindow):
         self._notice(
             "Plot controls",
             "Scroll to zoom around the cursor, drag to pan, or double-click to fit both axes. "
-            "Fit Y uses the current wavelength range. Auto Y refits the vertical scale on new spectra. "
+            "Fit Y uses the current wavelength window. Auto Y refits the vertical scale on new spectra. "
+            "Full scale restores the selected wavelength range and holds Y at the raw detector scale. "
             "Hover to read the nearest pixel. "
             "Upward amber triangles mark hot pixels. Downward teal triangles mark cold pixels. "
-            "The flags come from a matching dark library. Red shows channels that reached the backend’s full scale. "
+            "The flags come from a matching dark library. Saturation highlights mark channels that reached the raw detector ceiling. "
             "Right-click the plot to toggle the crosshair or place wavelength markers. "
-            "Use View to change the wavelength edges or display the wavelength color guide.",
+            "Use View to change the wavelength edges. Use Display to color the trace or show the wavelength color guide.",
             warning=False,
         )
 
@@ -1098,12 +1136,21 @@ class SpectrumWindow(QMainWindow):
         dialog.open()
 
     def _plot_controls(self):
-        has_trace = self.plot.latest is not None
+        frame = self.plot.latest
+        has_trace = frame is not None
         for control in (
             self.fit_y_button, self.fit_both_button, self.fit_y_action, self.fit_both_action,
-            *self.range_actions.values(),
+            self.full_scale_action, *self.range_actions.values(),
         ):
             control.setEnabled(has_trace)
+        detail = (
+            f"Raw detector ceiling is {format_quantity(frame.info.max_counts, 'counts')}."
+            if has_trace else "A spectrum is needed to read the detector ceiling."
+        )
+        self.full_scale_action.setToolTip(
+            f"Restore the selected wavelength range and hold Y at detector scale. {detail}"
+        )
+        self.full_scale_action.setStatusTip(detail)
 
     def _focus_title(self):
         self.title.setFocus()

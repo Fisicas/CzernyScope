@@ -9,6 +9,7 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
+import pytest
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialogButtonBox
@@ -150,8 +151,12 @@ def test_demo_capture_dark_and_display(tmp_path):
         QTimer.singleShot(50, pin_dark)
         window.dark_libraries_action.trigger()
         until(app, lambda: window.dark_inventory.selected_id == active.profile_id)
+        window.full_scale_button.click()
+        full_ceiling = window.plot.axes.get_ylim()[1]
         window.subtract.click()
         until(app, lambda: window.plot.latest.corrected_counts is not None)
+        assert window.full_scale_button.isChecked()
+        assert window.plot.axes.get_ylim()[1] == full_ceiling
         flags = window.plot.latest.pixel_flags
         assert flags[177] == 1 and flags[1680] == -1
         assert window.interpolate.isChecked() and window.plot.interpolate_pixels
@@ -160,6 +165,8 @@ def test_demo_capture_dark_and_display(tmp_path):
         assert not window.plot.hot.get_offsets().size and not window.plot.cold.get_offsets().size
         window.interpolate.click()
         assert not window.plot.interpolate_pixels
+        assert window.full_scale_button.isChecked()
+        assert window.plot.axes.get_ylim()[1] == full_ceiling
         window.pixels.click()
         window.pixels.click()
         assert window.interpolate.isChecked() and window.plot.interpolate_pixels
@@ -179,6 +186,8 @@ def test_demo_capture_dark_and_display(tmp_path):
         assert "No saved dark" in dialog.windowTitle() and "100,001 µs" in dialog.text()
         assert window.plot.latest.integration_us == 100_001
         assert window.plot.latest.corrected_counts is None
+        assert window.full_scale_button.isChecked()
+        assert window.plot.axes.get_ylim()[1] == full_ceiling
         dialog.reject()
         assert window.integration.text() == "100 ms"
         QTest.keyClick(window.integration.lineEdit(), Qt.Key.Key_Return)
@@ -206,6 +215,60 @@ def test_demo_capture_dark_and_display(tmp_path):
         assert reopened.plot.latest.dark_record.profile_id == active.profile_id
     finally:
         close_window(app, reopened)
+
+
+def test_display_controls_follow_each_attached_simulator(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    window = SpectrumWindow(tmp_path, "Maya2000Pro")
+    assert not window.full_scale_button.isEnabled()
+    assert not window.full_scale_button.isChecked()
+    window.resize(900, 620)
+    window.show()
+    try:
+        until(app, lambda: window.plot.latest is not None and window.is_live)
+        assert window.full_scale_button.defaultAction() is window.full_scale_action
+        assert window.full_scale_action in window.plot.context_menu.actions()
+        view = next(action.menu() for action in window.menuBar().actions() if action.text() == "&View")
+        assert window.full_scale_action in view.actions()
+        assert window.trace_color_action in window.display_menu.actions()
+        assert window.color_action in window.display_menu.actions()
+        assert window.width() == 900
+        for button in (window.full_scale_button, window.display_button):
+            assert button.isVisible() and button.parentWidget().rect().contains(button.geometry())
+
+        window.auto_y_button.click()
+        window.full_scale_button.click()
+        assert window.full_scale_action.isChecked() and not window.auto_y_button.isChecked()
+        first_scale = window.plot.axes.get_ylim()
+        assert first_scale == pytest.approx((0, 1.03 * 65_535))
+        assert "65,535 counts" in window.full_scale_button.toolTip()
+
+        window.live_button.click()
+        until(app, lambda: not window.is_live)
+        held = window.plot.latest
+        window.trace_color_action.trigger()
+        assert window.plot.wavelength_trace.get_visible() and not window.plot.wavelength_strip.get_visible()
+        window.color_action.trigger()
+        window.trace_color_action.trigger()
+        assert not window.plot.wavelength_trace.get_visible() and window.plot.wavelength_strip.get_visible()
+        assert window.plot.latest is held and window.plot.axes.get_ylim() == first_scale
+        window.live_button.click()
+        until(app, lambda: window.is_live and window.plot.latest is not held)
+        assert window.plot.axes.get_ylim() == first_scale
+
+        window.connect_button.click()
+        until(app, lambda: window.plot.latest is None and window.info is None)
+        assert not window.full_scale_button.isEnabled() and window.full_scale_button.isChecked()
+        usb_demo = next(action for action in window.demo_actions if "USB650" in action.text())
+        usb_demo.trigger()
+        until(app, lambda: window.plot.latest is not None)
+        assert window.full_scale_button.isEnabled() and window.full_scale_button.isChecked()
+        assert window.plot.axes.get_ylim() == pytest.approx((0, 1.03 * 4095))
+        assert "4,095 counts" in window.full_scale_button.toolTip()
+        window.fit_y_button.click()
+        assert not window.full_scale_button.isChecked()
+    finally:
+        close_window(app, window)
 
 
 def test_maya_starts_in_documented_display_range(tmp_path, monkeypatch):

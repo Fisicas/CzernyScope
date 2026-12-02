@@ -9,6 +9,7 @@ from matplotlib.collections import LineCollection
 from matplotlib.colors import to_rgb
 from matplotlib.figure import Figure
 from matplotlib.image import AxesImage
+from matplotlib.patheffects import Normal, Stroke
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QApplication, QMenu
 
@@ -22,22 +23,42 @@ VISIBLE_COLORS = (
     (535, "#85df99"), (568, "#c7e283"), (592, "#f9c975"), (620, "#f69a73"),
     (680, "#ef858e"), (780, "#c88296"),
 )
+_VISIBLE_ANCHORS, _VISIBLE_HEX = zip(*VISIBLE_COLORS, strict=True)
+_VISIBLE_RGB = np.asarray([to_rgb(color) for color in _VISIBLE_HEX]).T
 PLOT_BACKGROUND = "#161b21"
 AXIS_LABEL_COLOR = "#c4cbd2"
 PLOT_MUTED_COLOR = "#98a2ac"
 TRACE_COLOR = "#57deff"
 PERSISTENCE_RGB = to_rgb("#8db8e3")
 SATURATION_COLOR = "#ff737c"
+SATURATION_OUTLINE = "#fff0d9"
 MARKER_COLOR = "#c5b0ec"
 HOT_PIXEL_COLOR = "#e3b866"
 COLD_PIXEL_COLOR = "#8fd0c6"
 
 
-def _visible_colors():
-    anchors, colors = zip(*VISIBLE_COLORS, strict=True)
-    sample = np.linspace(*VISIBLE_NM, 401)
-    channels = np.asarray([to_rgb(color) for color in colors]).T
-    return np.column_stack([np.interp(sample, anchors, channel) for channel in channels])[None, :, :]
+def _wavelength_rgb(wavelengths):
+    return np.column_stack([np.interp(wavelengths, _VISIBLE_ANCHORS, channel) for channel in _VISIBLE_RGB])
+
+
+def _visible_trace_segments(wavelengths, counts):
+    lower, upper = VISIBLE_NM
+    start, end = wavelengths[:-1], wavelengths[1:]
+    finite = np.isfinite(wavelengths) & np.isfinite(counts)
+    keep = finite[:-1] & finite[1:] & (np.maximum(start, end) >= lower) & (np.minimum(start, end) <= upper)
+    points = np.column_stack((wavelengths, counts))
+    segments = np.stack((points[:-1][keep], points[1:][keep]), axis=1)
+
+    # Clip the drawable line to the visible band without altering any samples.
+    original_x = segments[:, :, 0]
+    clipped_x = original_x.clip(lower, upper)
+    crossing = (clipped_x != original_x).any(axis=1)
+    x = original_x[crossing]
+    y = segments[crossing, :, 1]
+    slopes = (y[:, 1] - y[:, 0]) / (x[:, 1] - x[:, 0])
+    segments[crossing, :, 1] = y + (clipped_x[crossing] - x) * slopes[:, None]
+    segments[:, :, 0] = clipped_x
+    return segments
 
 
 def _display_counts(frame, interpolate):
@@ -76,12 +97,14 @@ class SpectrumPlot(FigureCanvasQTAgg):
             self.axes, extent=(*VISIBLE_NM, 0.012, 0.027), interpolation="bilinear",
             transform=self.axes.get_xaxis_transform(), alpha=0.66, zorder=1.7, visible=False,
         )
-        self.wavelength_strip.set_data(_visible_colors())
+        self.wavelength_strip.set_data(_wavelength_rgb(np.linspace(*VISIBLE_NM, 401))[None, :, :])
         self.wavelength_strip.set_clip_path(self.axes.patch)
         self.axes.add_image(self.wavelength_strip)
         self.history = LineCollection([], linewidths=0.8, zorder=2)
         self.axes.add_collection(self.history)
         (self.trace,) = self.axes.plot([], [], color=TRACE_COLOR, linewidth=1.3, zorder=3)
+        self.wavelength_trace = LineCollection([], linewidths=1.4, capstyle="round", zorder=3.1, visible=False)
+        self.axes.add_collection(self.wavelength_trace, autolim=False)
         self.saturated_trace = LineCollection([], colors=SATURATION_COLOR, linewidths=2.1, zorder=3.5)
         self.axes.add_collection(self.saturated_trace)
         self.saturated_points = self.axes.scatter([], [], c=SATURATION_COLOR, s=19, linewidths=0, zorder=4.5)
@@ -121,6 +144,7 @@ class SpectrumPlot(FigureCanvasQTAgg):
         self.interpolate_pixels = False
         self.auto_scale_y = False
         self.wavelength_colors = False
+        self.trace_wavelength_colors = False
         self.wavelength_mode = "full"
         self.manual_wavelength_bounds = None
         self.auto_wavelength_bounds = None
@@ -143,8 +167,12 @@ class SpectrumPlot(FigureCanvasQTAgg):
         self.auto_scale_y_action = self.context_menu.addAction("Auto Y")
         self.auto_scale_y_action.setCheckable(True)
         self.auto_scale_y_action.toggled.connect(self.set_auto_scale_y)
-        self.context_fit_y = self.context_menu.addAction("Fit Y in visible range", self.fit_y)
+        self.context_fit_y = self.context_menu.addAction("Fit Y in current wavelength window", self.fit_y)
         self.context_fit_both = self.context_menu.addAction("Fit X and Y", self.fit_both)
+        self.full_scale_action = self.context_menu.addAction("Full scale")
+        self.full_scale_action.setCheckable(True)
+        self.full_scale_action.setEnabled(False)
+        self.full_scale_action.triggered.connect(self._toggle_full_scale)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -163,7 +191,9 @@ class SpectrumPlot(FigureCanvasQTAgg):
         self.drag = None
         self._panning = False
         self.frames.clear()
+        self.full_scale_action.setEnabled(False)
         self.trace.set_data([], [])
+        self._draw_trace_colors()
         self._draw_saturation()
         self.clear_markers()
         self._leave_axes(None)
@@ -187,6 +217,7 @@ class SpectrumPlot(FigureCanvasQTAgg):
             ):
                 self.frames.clear()
         self.latest = frame
+        self.full_scale_action.setEnabled(True)
         self.placeholder.set_visible(False)
         self.axes.xaxis.set_visible(True)
         self.axes.yaxis.set_visible(True)
@@ -197,8 +228,12 @@ class SpectrumPlot(FigureCanvasQTAgg):
         )
         self._draw_trace()
         self._draw_wavelength_colors()
-        if first:
+        if first and self.full_scale_active:
+            self.full_scale()
+        elif first:
             self.fit_both()
+        elif self.full_scale_active:
+            self._fit_full_scale_y()
         elif self.auto_scale_y:
             self.fit_y()
         if self.persistence_s:
@@ -242,7 +277,10 @@ class SpectrumPlot(FigureCanvasQTAgg):
         self.interpolate_pixels = enabled
         if self.latest is not None:
             self._draw_trace()
-            self.fit_y()
+            if self.full_scale_active:
+                self._fit_full_scale_y()
+            else:
+                self.fit_y()
         self.refresh_history()
         self.cursor_text.emit("")
 
@@ -254,9 +292,30 @@ class SpectrumPlot(FigureCanvasQTAgg):
     def _draw_wavelength_colors(self):
         self.wavelength_strip.set_visible(self.wavelength_colors and self.latest is not None)
 
+    def set_trace_wavelength_colors(self, enabled):
+        self.trace_wavelength_colors = enabled
+        self.trace.set_color(AXIS_LABEL_COLOR if enabled else TRACE_COLOR)
+        saturation_outline = [Stroke(linewidth=3.4, foreground=SATURATION_OUTLINE), Normal()]
+        self.saturated_trace.set_path_effects(saturation_outline if enabled else [])
+        self.saturated_points.set_edgecolor(SATURATION_OUTLINE if enabled else "face")
+        self.saturated_points.set_linewidth(0.9 if enabled else 0)
+        self._draw_trace_colors()
+        self.draw_idle()
+
+    def _draw_trace_colors(self):
+        enabled = self.trace_wavelength_colors and self.latest is not None
+        self.wavelength_trace.set_visible(enabled)
+        if not enabled:
+            self.wavelength_trace.set_segments([])
+            return
+        segments = _visible_trace_segments(self.latest.wavelengths_nm, self._latest_counts)
+        self.wavelength_trace.set_segments(segments)
+        self.wavelength_trace.set_colors(_wavelength_rgb(segments[:, :, 0].mean(axis=1)))
+
     def _draw_trace(self):
         self._latest_counts = _display_counts(self.latest, self.interpolate_pixels)
         self.trace.set_data(self.latest.wavelengths_nm, self._latest_counts)
+        self._draw_trace_colors()
         self._draw_saturation()
         self._draw_flags()
         self._draw_markers()
@@ -302,7 +361,7 @@ class SpectrumPlot(FigureCanvasQTAgg):
         elif mode not in {"auto", "full"}:
             raise ValueError(f"Unknown wavelength display mode: {mode!r}.")
         self.wavelength_mode = mode
-        self.fit_both()
+        self._refit_selected_bounds()
 
     def set_auto_wavelength_bounds(self, bounds):
         bounds = _validated_bounds(bounds)
@@ -310,7 +369,7 @@ class SpectrumPlot(FigureCanvasQTAgg):
             return
         self.auto_wavelength_bounds = bounds
         if self.wavelength_mode == "auto" and self._follows_bounds:
-            self.fit_both()
+            self._refit_selected_bounds()
 
     def _selected_bounds(self):
         wavelength = self.latest.wavelengths_nm
@@ -325,14 +384,52 @@ class SpectrumPlot(FigureCanvasQTAgg):
         return (lower, upper) if lower < upper else (lower - 0.5, upper + 0.5)
 
     def fit_both(self):
+        self.full_scale_action.setChecked(False)
+        self._refit_selected_bounds()
+
+    def _fit_selected_x(self):
         self._follows_bounds = True
+        wavelength = self.latest.wavelengths_nm
+        lower, upper = self._selected_bounds()
+        self.axes.set_xlim((lower, upper) if wavelength[-1] >= wavelength[0] else (upper, lower))
+        self._draw_markers()
+
+    def _refit_selected_bounds(self):
         if self.latest is not None:
-            wavelength = self.latest.wavelengths_nm
-            lower, upper = self._selected_bounds()
-            self.axes.set_xlim((lower, upper) if wavelength[-1] >= wavelength[0] else (upper, lower))
-            self._draw_markers()
-            self.fit_y()
+            self._fit_selected_x()
+            if self.full_scale_active:
+                self._fit_full_scale_y()
+            else:
+                self.fit_y()
             self.draw_idle()
+
+    @property
+    def full_scale_active(self):
+        return self.full_scale_action.isChecked()
+
+    def _toggle_full_scale(self, checked):
+        if checked:
+            self.full_scale()
+
+    def full_scale(self):
+        if self.latest is None:
+            return
+        self.set_auto_scale_y(False)
+        self.full_scale_action.setChecked(True)
+        self._fit_selected_x()
+        self._fit_full_scale_y(keep_lower=False)
+        self.draw_idle()
+
+    def _fit_full_scale_y(self, *, keep_lower=True):
+        upper = 1.03 * self.latest.info.max_counts
+        lower = float(self._visible_counts().min(initial=0.0))
+        if lower < 0:
+            lower -= 0.02 * (upper - lower)
+        current = self.axes.get_ylim()
+        if keep_lower:
+            lower = min(lower, current[0])
+        if current != (lower, upper):
+            self.axes.set_ylim(lower, upper)
 
     def set_auto_scale_y(self, enabled):
         if enabled == self.auto_scale_y:
@@ -342,12 +439,16 @@ class SpectrumPlot(FigureCanvasQTAgg):
         if enabled:
             self.fit_y()
 
-    def fit_y(self):
-        if self.latest is None:
-            return
+    def _visible_counts(self):
         xmin, xmax = sorted(self.axes.get_xlim())
         in_view = (self.latest.wavelengths_nm >= xmin) & (self.latest.wavelengths_nm <= xmax)
-        values = self._latest_counts[in_view & np.isfinite(self._latest_counts)]
+        return self._latest_counts[in_view & np.isfinite(self._latest_counts)]
+
+    def fit_y(self):
+        self.full_scale_action.setChecked(False)
+        if self.latest is None:
+            return
+        values = self._visible_counts()
         if values.size:
             lower, upper = float(np.min(values)), float(np.max(values))
             span = max(upper - lower, 1.0)
@@ -488,6 +589,7 @@ class SpectrumPlot(FigureCanvasQTAgg):
 
     def _motion(self, event):
         if self.drag is not None and (self._panning or self._outside_drag_threshold(event)):
+            self.full_scale_action.setChecked(False)
             self._panning = True
             self._follows_bounds = False
             origin_x, origin_y, xlim, ylim = self.drag
@@ -527,6 +629,7 @@ class SpectrumPlot(FigureCanvasQTAgg):
     def _zoom(self, event):
         if event.inaxes != self.axes or self.latest is None:
             return
+        self.full_scale_action.setChecked(False)
         self._follows_bounds = False
         factor = 1.18 ** -event.step
         self.axes.set_xlim([event.xdata + (bound - event.xdata) * factor for bound in self.axes.get_xlim()])

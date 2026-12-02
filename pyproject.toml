@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spectrometer-live"
-version = "0.4.0"
+version = "0.4.1"
 description = "CzernyScope live spectrum acquisition for Maya2000 Pro and USB650 on Windows"
 readme = "README.md"
 requires-python = ">=3.12"

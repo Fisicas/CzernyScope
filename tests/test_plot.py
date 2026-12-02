@@ -146,6 +146,14 @@ def test_saturation_uses_raw_full_scale_and_tracks_visible_trace(plot):
     trace = pixels[row - 3:row + 4, x - 3:x + 4, :3]
     assert np.any((trace[..., 0] > 220) & (trace[..., 1] < 136) & (trace[..., 2] < 136))
 
+    plain_edges = plot.saturated_points.get_edgecolors().copy()
+    plot.set_trace_wavelength_colors(True)
+    assert plot.saturated_trace.get_path_effects()
+    assert not np.array_equal(plot.saturated_points.get_edgecolors(), plain_edges)
+    np.testing.assert_array_equal(plot.saturated_points.get_offsets(), [[660, 3995]])
+    plot.set_trace_wavelength_colors(False)
+    np.testing.assert_array_equal(plot.saturated_points.get_edgecolors(), plain_edges)
+
     plot.set_interpolate_pixels(True)
     assert not plot.saturated_trace.get_segments()
     np.testing.assert_array_equal(plot.saturated_points.get_offsets(), [[700, 4000], [660, 2407.5]])
@@ -282,6 +290,102 @@ def test_live_auto_y_follows_signal_and_preserves_wavelength_limits(plot):
     assert plot.axes.get_ylim() == manual
     plot.fit_y()
     assert plot.axes.get_ylim()[1] > 4045
+
+
+def test_full_scale_holds_backend_limits_and_preserves_signed_counts(plot):
+    original = frame()
+    maximum = 30_521
+    raw = np.array([450, 20, 65, 125, 200, 300, 100], dtype=float)
+    dark = np.full(raw.size, 250.0)
+    corrected = replace(
+        original, info=replace(original.info, max_counts=maximum), raw_counts=raw,
+        corrected_counts=raw - dark, dark_record=replace(original.dark_record, counts=dark),
+    )
+    assert not plot.full_scale_action.isEnabled()
+    plot.set_wavelength_bounds("auto")
+    plot.set_auto_wavelength_bounds((391, 745))
+    plot.show_frame(corrected)
+    plot.set_auto_scale_y(True)
+    zoom = SimpleNamespace(inaxes=plot.axes, step=1, xdata=550, ydata=0)
+    plot._zoom(zoom)
+    assert plot.axes.get_xlim() != (745, 391)
+
+    plot.full_scale_action.trigger()
+    lower, upper = plot.axes.get_ylim()
+    assert plot.full_scale_active and plot.full_scale_action.isChecked()
+    assert not plot.auto_scale_y_action.isChecked()
+    assert plot.axes.get_xlim() == (745, 391)
+    assert lower <= corrected.corrected_counts.min()
+    assert upper == pytest.approx(1.03 * maximum)
+
+    plot.set_auto_wavelength_bounds((399, 720))
+    assert plot.axes.get_xlim() == (720, 399)
+    plot.set_interpolate_pixels(True)
+    plot.show_frame(replace(corrected, integration_us=10_000, corrected_counts=None))
+    assert plot.axes.get_ylim() == (lower, upper)
+    more_negative = replace(corrected, corrected_counts=corrected.corrected_counts - 500)
+    plot.show_frame(more_negative)
+    assert plot.axes.get_ylim()[0] <= more_negative.corrected_counts[1]
+    assert plot.axes.get_ylim()[1] == upper
+
+    plot.fit_y()
+    assert not plot.full_scale_active and not plot.full_scale_action.isChecked()
+    plot.full_scale()
+    plot.fit_both()
+    assert not plot.full_scale_active
+    plot.full_scale()
+    plot.set_auto_scale_y(True)
+    assert not plot.full_scale_active and plot.auto_scale_y_action.isChecked()
+    plot.full_scale()
+    plot._zoom(zoom)
+    assert not plot.full_scale_active
+    plot.full_scale()
+    plot.draw()
+    press = SimpleNamespace(inaxes=plot.axes, xdata=550, ydata=0, x=100, y=100, button=1, dblclick=False)
+    drag = SimpleNamespace(inaxes=plot.axes, xdata=590, ydata=0, x=140, y=100)
+    plot._press(press)
+    plot._motion(drag)
+    assert not plot.full_scale_active
+    plot.full_scale()
+    plot.clear()
+    assert not plot.full_scale_action.isEnabled() and plot.full_scale_action.isChecked()
+    assert plot.latest is None
+    replacement = replace(corrected, info=replace(corrected.info, max_counts=4095), corrected_counts=None)
+    plot.show_frame(replacement)
+    assert plot.full_scale_active and plot.full_scale_action.isEnabled()
+    assert plot.axes.get_ylim() == pytest.approx((0, 1.03 * 4095))
+
+
+def test_wavelength_trace_colors_absolute_nm_and_preserves_gaps(plot):
+    original = frame()
+    wavelengths = np.array([850, 700, 650, 520, 500, 420, 300], dtype=float)
+    counts = np.array([390, 240, 190, np.nan, 200, 120, 0], dtype=float)
+    plot.show_frame(replace(original, wavelengths_nm=wavelengths, corrected_counts=counts, dark_record=None))
+    assert not plot.wavelength_trace.get_visible() and not plot.wavelength_strip.get_visible()
+
+    plot.set_trace_wavelength_colors(True)
+    assert plot.wavelength_trace.get_visible() and not plot.wavelength_strip.get_visible()
+    segments = plot.wavelength_trace.get_segments()
+    np.testing.assert_array_equal(np.asarray(segments)[:, :, 0], [[780, 700], [700, 650], [500, 420], [420, 380]])
+    np.testing.assert_array_equal(np.asarray(segments)[:, :, 1], [[320, 240], [240, 190], [200, 120], [120, 80]])
+    np.testing.assert_array_equal(plot.trace.get_xdata(), wavelengths)
+    np.testing.assert_allclose(plot.trace.get_ydata(), counts, equal_nan=True)
+
+    colors = plot.wavelength_trace.get_colors().copy()
+    plot.set_wavelength_colors(True)
+    strip_rgb = np.asarray(plot.wavelength_strip.get_array())[0]
+    midpoints = [740, 675, 460, 400]
+    np.testing.assert_allclose(colors[:, :3], strip_rgb[np.asarray(midpoints) - 380])
+    assert not np.array_equal(colors[0], colors[2])
+    plot.set_wavelength_bounds("manual", (395, 745))
+    plot._zoom(SimpleNamespace(inaxes=plot.axes, step=1, xdata=600, ydata=240))
+    np.testing.assert_array_equal(plot.wavelength_trace.get_colors(), colors)
+
+    plot.set_trace_wavelength_colors(False)
+    assert not plot.wavelength_trace.get_visible() and plot.wavelength_strip.get_visible()
+    plot.set_trace_wavelength_colors(True)
+    plot.clear()
+    assert not plot.wavelength_trace.get_visible() and not plot.wavelength_strip.get_visible()
 
 
 def test_persistence_starts_at_one_second_and_resets_on_averaging_change(plot):
