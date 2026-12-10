@@ -27,7 +27,7 @@ Keep the versions in `pyproject.toml` and `spectrometer_app/__init__.py` in sync
 
 The Windows build workflow runs either on request or for a version tag. It tests the app and uploads build artifacts for review. To make an update visible to installed copies, publish a stable GitHub Release for the matching tag with the reviewed installer, portable ZIP, checksum files, and manifest. A source push or tag alone does not make an update available. [GitHub release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)
 
-On an older build, verify that **Help → Check for updates** finds the published release. Close CzernyScope before running the installer. The updater opens the release page for the user to download the installer.
+On an older build, verify that **Help → Check for updates** finds the published release. On a Windows build with in-app installation, choose **Install update** on a disposable installation. Verify that CzernyScope downloads and verifies the matching setup file, closes the app, and opens Windows Setup. Complete the upgrade and reopen the app. **View release…** also supports a manual upgrade by downloading the installer and closing CzernyScope before running it.
 
 ## Binary distribution review
 

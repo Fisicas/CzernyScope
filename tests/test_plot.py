@@ -17,7 +17,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from spectrometer_app.core import DarkRecord, Frame, InstrumentInfo
-from spectrometer_app.plot import SpectrumPlot
+from spectrometer_app.plot import AXIS_LABEL_COLOR, SpectrumPlot
 
 
 @pytest.fixture
@@ -362,9 +362,12 @@ def test_wavelength_trace_colors_absolute_nm_and_preserves_gaps(plot):
     counts = np.array([390, 240, 190, np.nan, 200, 120, 0], dtype=float)
     plot.show_frame(replace(original, wavelengths_nm=wavelengths, corrected_counts=counts, dark_record=None))
     assert not plot.wavelength_trace.get_visible() and not plot.wavelength_strip.get_visible()
+    plot.set_trace_color("#cca648")
+    assert plot.trace.get_color() == "#cca648"
 
     plot.set_trace_wavelength_colors(True)
     assert plot.wavelength_trace.get_visible() and not plot.wavelength_strip.get_visible()
+    assert plot.trace.get_color() == AXIS_LABEL_COLOR
     segments = plot.wavelength_trace.get_segments()
     np.testing.assert_array_equal(np.asarray(segments)[:, :, 0], [[780, 700], [700, 650], [500, 420], [420, 380]])
     np.testing.assert_array_equal(np.asarray(segments)[:, :, 1], [[320, 240], [240, 190], [200, 120], [120, 80]])
@@ -379,10 +382,13 @@ def test_wavelength_trace_colors_absolute_nm_and_preserves_gaps(plot):
     assert not np.array_equal(colors[0], colors[2])
     plot.set_wavelength_bounds("manual", (395, 745))
     plot._zoom(SimpleNamespace(inaxes=plot.axes, step=1, xdata=600, ydata=240))
+    plot.set_trace_color("#98d639")
     np.testing.assert_array_equal(plot.wavelength_trace.get_colors(), colors)
+    assert plot.trace.get_color() == AXIS_LABEL_COLOR
 
     plot.set_trace_wavelength_colors(False)
     assert not plot.wavelength_trace.get_visible() and plot.wavelength_strip.get_visible()
+    assert plot.trace.get_color() == "#98d639"
     plot.set_trace_wavelength_colors(True)
     plot.clear()
     assert not plot.wavelength_trace.get_visible() and not plot.wavelength_strip.get_visible()

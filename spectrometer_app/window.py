@@ -8,21 +8,21 @@ from pathlib import Path
 
 import numpy as np
 from matplotlib import get_data_path
-from PySide6.QtCore import QObject, QPoint, QPointF, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QPoint, QPointF, QSettings, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction, QActionGroup, QColor, QFontDatabase, QIcon, QKeySequence, QPainter, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QBoxLayout, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QAbstractSpinBox, QApplication, QBoxLayout, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
     QSizePolicy, QStyle, QStyleOptionButton, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import APP_NAME, __version__
 from .core import MAX_SCANS_TO_AVERAGE
-from .dialogs import DarkLibrariesDialog, DarkSessionDialog, WavelengthRangeDialog, local_date
+from .dialogs import DarkLibrariesDialog, DarkOptions, DarkSessionDialog, WavelengthRangeDialog, local_date
 from .fields import QuantityField
-from .plot import SpectrumPlot
+from .plot import TRACE_COLOR, SpectrumPlot
 from .quantities import format_exposure, format_number, format_quantity
 from .updates import UpdateController
 from .worker import AcquisitionWorker, Capture, DarkInventory
@@ -30,6 +30,7 @@ from .worker import AcquisitionWorker, Capture, DarkInventory
 
 DEFAULT_SERIES_COUNT = 10
 DEFAULT_SERIES_INTERVAL_S = 0.5
+TRACE_COLOR_SETTING = "display/trace_color"
 
 
 STYLE = """
@@ -95,6 +96,7 @@ QCheckBox::indicator:checked:disabled {
   background: #6985a1; border-color: #6985a1;
 }
 QPushButton[role="stepper"] { padding: 0; }
+QToolButton#traceColorSwatch { padding: 2px; }
 QProgressBar { background: #232a32; border: 1px solid #3a4652; border-radius: 4px; }
 QProgressBar::chunk { background: #8db8e3; border-radius: 3px; }
 QFrame#plotFrame { background: #161b21; border: 1px solid #2b333c; border-radius: 8px; }
@@ -259,6 +261,7 @@ class SpectrumWindow(QMainWindow):
         self.dark_inventory = DarkInventory((), None, None, None)
         self.range_mode = "auto"
         self.requests = Requests(self)
+        self.display_settings = QSettings(APP_NAME, APP_NAME)
         self.updates = UpdateController(self)
 
         self._build_ui()
@@ -358,7 +361,7 @@ class SpectrumWindow(QMainWindow):
         self.dark_profile_label = label("", wrap=True)
         self.dark_profile_label.hide()
         layout.addWidget(self.dark_profile_label)
-        self.dark_button = QPushButton("Collect dark library…")
+        self.dark_button = QPushButton("Collect dark library")
         self.dark_button.clicked.connect(self._toggle_dark)
         layout.addWidget(self.dark_button)
 
@@ -480,7 +483,14 @@ class SpectrumWindow(QMainWindow):
         title_area.setSpacing(2)
         title_area.addWidget(label("Spectrum", "title"))
         self.subtitle = label("No instrument connected")
-        title_area.addWidget(self.subtitle)
+        self.trace_color_swatch = QToolButton()
+        self.trace_color_swatch.setObjectName("traceColorSwatch")
+        self.trace_color_swatch.setAccessibleName("Choose spectrum trace color")
+        self.trace_color_swatch.setIconSize(QSize(12, 12))
+        self.trace_color_swatch.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        subtitle_row = row(self.trace_color_swatch, self.subtitle)
+        subtitle_row.addStretch()
+        title_area.addLayout(subtitle_row)
         header.addLayout(title_area, 1)
         self.live_state = label("Disconnected")
         self.live_state.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -532,6 +542,9 @@ class SpectrumWindow(QMainWindow):
         plot_layout = QVBoxLayout(plot_frame)
         plot_layout.setContentsMargins(3, 3, 3, 3)
         self.plot = SpectrumPlot()
+        saved_color = QColor(self.display_settings.value(TRACE_COLOR_SETTING, TRACE_COLOR, type=str))
+        if saved_color.isValid():
+            self.plot.set_trace_color(saved_color.name())
         self.plot.set_wavelength_bounds(self.range_mode)
         self.plot.setToolTip("Scroll to zoom, drag to pan, double-click to fit, or right-click for plot tools.")
 
@@ -623,6 +636,12 @@ class SpectrumWindow(QMainWindow):
         self.range_actions["auto"].setToolTip("Use documented spectral channels and supported dark-derived limits.")
         self.range_actions["manual"].setToolTip("Enter the lower and upper wavelengths to display in nanometers.")
         self.range_actions["full"].setToolTip("Show all returned channels, including detector edges and padding.")
+        self.trace_color_picker_action = self._add_action(self.display_menu, "Trace color…", self._choose_trace_color)
+        self.trace_color_picker_action.setToolTip("Choose a solid color for the displayed spectrum.")
+        self.plot.context_menu.addSeparator()
+        self.plot.context_menu.addAction(self.trace_color_picker_action)
+        self.trace_color_swatch.setDefaultAction(self.trace_color_picker_action)
+        self._update_trace_color_swatch()
         self.trace_color_action = QAction("Color trace by wavelength", self)
         self.trace_color_action.setCheckable(True)
         self.trace_color_action.setToolTip("Color the current trace with approximate hues for 380–780 nm.")
@@ -640,6 +659,10 @@ class SpectrumWindow(QMainWindow):
         self.scan_action = self._add_action(devices, "Rescan USB devices", self._scan, "F5")
         self.dark_libraries_action = self._add_action(devices, "Dark libraries…", self._choose_dark_library)
         self.dark_libraries_action.setToolTip("Review and reuse completed dark libraries for this instrument.")
+        self.dark_options_action = self._add_action(
+            devices, "Collect dark library with options…", self._open_dark_options,
+        )
+        self.dark_options_action.setToolTip("Set scan averaging, a library label, or a measured temperature.")
         demo = devices.addMenu("Open simulated instrument")
         self.demo_actions = [
             self._add_action(demo, model, lambda checked=False, model=model: self._open_demo(model))
@@ -650,6 +673,20 @@ class SpectrumWindow(QMainWindow):
         help_menu.addAction(self.updates.check_action)
         help_menu.addAction(self.updates.automatic_action)
         self._add_action(help_menu, f"About {APP_NAME}", self._about)
+
+    def _update_trace_color_swatch(self):
+        swatch = QPixmap(12, 12)
+        swatch.fill(QColor(self.plot.trace_color))
+        self.trace_color_picker_action.setIcon(QIcon(swatch))
+
+    def _choose_trace_color(self):
+        color = QColorDialog.getColor(QColor(self.plot.trace_color), self, "Spectrum trace color")
+        if color.isValid():
+            self.plot.set_trace_color(color.name())
+            self.trace_color_action.setChecked(False)
+            self._update_trace_color_swatch()
+            self.display_settings.setValue(TRACE_COLOR_SETTING, self.plot.trace_color)
+            self.display_settings.sync()
 
     def _start_worker(self):
         self.thread = QThread(self)
@@ -1011,15 +1048,23 @@ class SpectrumWindow(QMainWindow):
             self.worker.request_immediate_dark_cancel()
             self.requests.cancel_dark.emit()
             return
-        if self.info is None or self.capturing or self.armed is not None:
+        self._start_dark(DarkOptions(averages=1, label=None, temperature_c=None, temperature_source=None))
+
+    def _open_dark_options(self):
+        if not self.dark_options_action.isEnabled():
             return
         dialog = DarkSessionDialog(self, simulated="demo" in self.info.backend.casefold())
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.calibrating = True
-            self._update_controls()
-            if self.is_live:
-                self.worker.request_immediate_read_stop()
-            self.requests.dark.emit(dialog.options())
+            self._start_dark(dialog.options())
+
+    def _start_dark(self, options):
+        if self.info is None or self.connecting or self.capturing or self.calibrating or self.armed is not None:
+            return
+        self.calibrating = True
+        self._update_controls()
+        if self.is_live:
+            self.worker.request_immediate_read_stop()
+        self.requests.dark.emit(options)
 
     def _choose_dark_library(self):
         state = self.dark_inventory
@@ -1036,7 +1081,13 @@ class SpectrumWindow(QMainWindow):
         if not active:
             self.dark_progress_group.hide()
             self.warned_darks.clear()
-            self.statusBar().showMessage(status, 12_000)
+            if status:
+                self.statusBar().showMessage(f"{status}. Uncover the fiber.")
+                QApplication.alert(self)
+            else:
+                self.statusBar().clearMessage()
+        else:
+            self.statusBar().showMessage(status)
         self._update_controls()
 
     @Slot(object)
@@ -1192,11 +1243,13 @@ class SpectrumWindow(QMainWindow):
         self.interpolate.setEnabled(not self.capturing)
         self.auto_button.setEnabled(editable and acquisition_valid and not self.auto_pending)
         self.dark_libraries_action.setEnabled(editable)
+        self.dark_options_action.setEnabled(editable)
         self.dark_button.setEnabled(available and (editable or self.calibrating))
-        self.dark_button.setText("Cancel dark session" if self.calibrating else "Collect dark library…")
+        self.dark_button.setText("Cancel dark session" if self.calibrating else "Collect dark library")
         self.dark_button.setToolTip(
             "Cancel the sweep and retain previously completed libraries." if self.calibrating
-            else "With the fiber covered, collect and save a reusable dark library."
+            else "Cover the fiber before clicking. The sweep takes one scan at each supported integration "
+                 "from 10 to 3,000 ms and takes several minutes on a spectrometer."
         )
         for control in (self.title, self.location, self.count, self.interval):
             control.setEnabled(not busy and not armed)

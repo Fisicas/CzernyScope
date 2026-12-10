@@ -1,16 +1,22 @@
-"""Check the stable release channel without modifying the installation."""
+"""Check the stable release channel and offer a verified Windows installer."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import shutil
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-from PySide6.QtCore import QObject, QSettings, QTimer, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QSettings, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QLabel, QPlainTextEdit, QVBoxLayout
 
@@ -21,11 +27,20 @@ REPOSITORY_URL = "https://github.com/Fisicas/CzernyScope"
 RELEASE_API = "https://api.github.com/repos/Fisicas/CzernyScope/releases/latest"
 CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_INSTALLER_BYTES = 512 * 1024 * 1024
+MAX_CHECKSUM_BYTES = 1024
+DOWNLOAD_CHUNK_BYTES = 256 * 1024
+ASSET_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 _STABLE_VERSION = re.compile(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+_SHA256 = re.compile(r"[0-9a-f]{64}", re.IGNORECASE | re.ASCII)
 
 
 class UpdateCheckError(RuntimeError):
     """A check could not determine the latest stable release."""
+
+
+class UpdateInstallError(RuntimeError):
+    """The installer could not be verified, downloaded, or started."""
 
 
 def stable_version(value: str) -> tuple[int, int, int]:
@@ -44,13 +59,50 @@ def check_due(last_attempt, now: float) -> bool:
 
 
 @dataclass(frozen=True)
+class InstallerAsset:
+    filename: str
+    url: str
+    size: int
+    sha256: str | None
+    checksum_url: str | None
+
+
+@dataclass(frozen=True)
 class Release:
     version: str
     page_url: str
     notes: str
+    installer: InstallerAsset | None = None
 
     def newer_than(self, installed: str = __version__) -> bool:
         return stable_version(self.version) > stable_version(installed)
+
+
+def _release_installer(metadata: dict, tag: str) -> InstallerAsset | None:
+    assets = metadata.get("assets")
+    if not isinstance(assets, list):
+        return None
+    base = f"{REPOSITORY_URL}/releases/download/{tag}"
+    filename = f"{APP_NAME}-{tag.removeprefix('v')}-setup.exe"
+    canonical = {
+        asset["name"]: asset for asset in assets
+        if isinstance(asset, dict) and asset.get("name") in (filename, f"{filename}.sha256")
+        and asset.get("browser_download_url") == f"{base}/{asset['name']}"
+        and asset.get("state", "uploaded") == "uploaded"
+    }
+    setup = canonical.get(filename)
+    if setup is None or type(setup.get("size")) is not int or not 0 < setup["size"] <= MAX_INSTALLER_BYTES:
+        return None
+    digest = setup.get("digest")
+    if digest is not None:
+        if not isinstance(digest, str) or not digest.startswith("sha256:") or not _SHA256.fullmatch(digest[7:]):
+            return None
+        digest = digest[7:].lower()
+    checksum = canonical.get(f"{filename}.sha256")
+    checksum_url = checksum["browser_download_url"] if checksum else None
+    if digest is None and checksum_url is None:
+        return None
+    return InstallerAsset(filename, setup["browser_download_url"], setup["size"], digest, checksum_url)
 
 
 def fetch_latest_release(timeout: float = 6.0) -> Release | None:
@@ -95,11 +147,124 @@ def fetch_latest_release(timeout: float = 6.0) -> Release | None:
     notes = metadata.get("body")
     if notes is not None and not isinstance(notes, str):
         raise UpdateCheckError("GitHub returned invalid release notes.")
-    return Release(tag.removeprefix("v"), canonical_url, notes or "No release notes were provided.")
+    return Release(tag.removeprefix("v"), canonical_url, notes or "No release notes were provided.",
+                   _release_installer(metadata, tag))
+
+
+class _AssetRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        address = urlsplit(newurl)
+        if (address.scheme != "https" or address.hostname not in ASSET_HOSTS
+                or address.port not in (None, 443) or address.username is not None):
+            raise UpdateInstallError("GitHub redirected the installer to an unexpected address.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _installer_digest(asset: InstallerAsset, opener, timeout: float) -> str:
+    if asset.checksum_url is None:
+        if asset.sha256 is None:
+            raise UpdateInstallError("This release has no published installer checksum.")
+        return asset.sha256
+    with opener.open(asset.checksum_url, timeout=timeout) as response:
+        raw = response.read(MAX_CHECKSUM_BYTES + 1)
+    try:
+        fields = raw.decode("ascii").split()
+    except UnicodeDecodeError:
+        fields = []
+    if (len(raw) > MAX_CHECKSUM_BYTES or len(fields) != 2 or not _SHA256.fullmatch(fields[0])
+            or fields[1].removeprefix("*") != asset.filename):
+        raise UpdateInstallError("GitHub returned an invalid installer checksum.")
+    digest = fields[0].lower()
+    if asset.sha256 is not None and asset.sha256 != digest:
+        raise UpdateInstallError("The published installer checksums disagree.")
+    return digest
+
+
+def _discard_installer(path: Path):
+    try:
+        path.unlink(missing_ok=True)
+        path.parent.rmdir()
+    except OSError:
+        pass  # Best effort if another process is reading the temporary file.
+
+
+def download_installer(asset: InstallerAsset, cancelled: threading.Event, timeout: float = 15.0) -> Path | None:
+    """Download the installer into an isolated temporary folder and validate its bytes."""
+    if cancelled.is_set():
+        return None
+    opener = build_opener(_AssetRedirect())
+    partial = None
+    try:
+        expected = _installer_digest(asset, opener, timeout)
+        if cancelled.is_set():
+            return None
+        received, digest = 0, hashlib.sha256()
+        # The OS closes the temporary stream if CzernyScope exits during a download.
+        with tempfile.TemporaryFile() as stream:
+            with opener.open(asset.url, timeout=timeout) as response:
+                while not cancelled.is_set():
+                    block = response.read1(DOWNLOAD_CHUNK_BYTES)
+                    if not block:
+                        break
+                    received += len(block)
+                    if received > asset.size:
+                        raise UpdateInstallError("The installer download exceeds the published file size.")
+                    stream.write(block)
+                    digest.update(block)
+            if cancelled.is_set():
+                return None
+            if received != asset.size or digest.hexdigest() != expected:
+                raise UpdateInstallError("The installer download did not match the published size or SHA-256.")
+            folder = Path(tempfile.mkdtemp(prefix="CzernyScope-update-"))
+            partial = folder / f"{asset.filename}.part"
+            stream.seek(0)
+            with partial.open("xb") as installer:
+                shutil.copyfileobj(stream, installer, length=DOWNLOAD_CHUNK_BYTES)
+            if cancelled.is_set():
+                return None
+            verified = folder / asset.filename
+            partial.replace(verified)
+            return verified
+    except (URLError, OSError) as exc:
+        raise UpdateInstallError("Could not download the installer. Try again or open the release page.") from exc
+    finally:
+        if partial is not None:
+            _discard_installer(partial)
+
+
+def _set_dll_directory(path: str | None):
+    from ctypes import WinDLL, WinError, get_last_error
+    from ctypes.wintypes import BOOL, LPCWSTR
+
+    setter = WinDLL("kernel32", use_last_error=True).SetDllDirectoryW
+    setter.argtypes = [LPCWSTR]
+    setter.restype = BOOL
+    if not setter(path):
+        raise WinError(get_last_error())
+
+
+def launch_installer(path: Path) -> bool:
+    process = QProcess()
+    process.setProgram(str(path))
+    process.setWorkingDirectory(str(path.parent))
+    environment = QProcessEnvironment.systemEnvironment()
+    # Setup may offer to restart the app after replacing the old frozen bundle.
+    environment.insert("PYINSTALLER_RESET_ENVIRONMENT", "1")
+    process.setProcessEnvironment(environment)
+    bundle_directory = getattr(sys, "_MEIPASS", None) if getattr(sys, "frozen", False) else None
+    if not bundle_directory:
+        return process.startDetached()
+    # Do not give the native installer the frozen application's DLL directory.
+    _set_dll_directory(None)
+    try:
+        return process.startDetached()
+    finally:
+        _set_dll_directory(bundle_directory)
 
 
 class UpdateController(QObject):
     completed = Signal(object, str, bool)
+    install_completed = Signal(object, object, str)
 
     def __init__(self, window, settings=None):
         super().__init__(window)
@@ -110,6 +275,10 @@ class UpdateController(QObject):
         self.pending = None
         self.dialog = None
         self.completed.connect(self._completed)
+        self.install_completed.connect(self._install_completed)
+        self.install_cancel = None
+        self.install_button = None
+        self.hint = None
 
         self.check_action = QAction("Check for updates…", self)
         self.check_action.triggered.connect(lambda: self.check(manual=True))
@@ -181,8 +350,11 @@ class UpdateController(QObject):
         self._deliver()
 
     def _busy(self):
+        return self._acquisition_busy() or bool(self.window.dialogs) or QApplication.activeModalWidget() is not None
+
+    def _acquisition_busy(self):
         return (self.window.capturing or self.window.calibrating or self.window.armed is not None
-                or bool(self.window.dialogs) or QApplication.activeModalWidget() is not None)
+                or getattr(self.window, "connecting", False) or getattr(self.window, "closing", False))
 
     def _deliver(self):
         if self.closed or self.pending is None:
@@ -218,12 +390,22 @@ class UpdateController(QObject):
         notes.setReadOnly(True)
         notes.setPlainText(release.notes)
         layout.addWidget(notes, 1)
-        hint = QLabel("View release opens GitHub in your browser. Close CzernyScope before running the installer.")
+        can_install = sys.platform == "win32" and release.installer is not None
+        hint = QLabel(
+            "Install update downloads and verifies Windows Setup, then closes CzernyScope."
+            if can_install else "View release opens GitHub in your browser."
+        )
+        self.hint = hint
+        hint.setTextFormat(Qt.TextFormat.PlainText)
         hint.setWordWrap(True)
         layout.addWidget(hint)
         buttons = QDialogButtonBox()
+        if can_install:
+            self.install_button = buttons.addButton("Install update…", QDialogButtonBox.ButtonRole.ActionRole)
+            self.install_button.clicked.connect(lambda: self._begin_install(release.installer))
         view = buttons.addButton("View release…", QDialogButtonBox.ButtonRole.AcceptRole)
         later = buttons.addButton("Later", QDialogButtonBox.ButtonRole.RejectRole)
+        later.setDefault(True)
         skip = buttons.addButton("Skip this version", QDialogButtonBox.ButtonRole.ActionRole)
         layout.addWidget(buttons)
 
@@ -239,8 +421,10 @@ class UpdateController(QObject):
             dialog.reject()
 
         def finished(_result):
+            self._cancel_install()
             self.window.dialogs.discard(dialog)
             self.dialog = None
+            self.install_button = self.hint = None
             if not self.closed:
                 self.check_action.setEnabled(True)
 
@@ -250,8 +434,71 @@ class UpdateController(QObject):
         dialog.finished.connect(finished)
         dialog.show()
 
+    def _begin_install(self, asset: InstallerAsset):
+        if self.closed or self.install_cancel is not None:
+            return
+        if self._acquisition_busy() or self.window.dialogs.difference((self.dialog,)):
+            self.hint.setText("Finish the active work in CzernyScope before installing an update.")
+            return
+        cancelled = self.install_cancel = threading.Event()
+        self.install_button.setEnabled(False)
+        self.hint.setText("Downloading and verifying Windows Setup. Choose Later to cancel the download.")
+
+        def work():
+            path, error = None, ""
+            try:
+                path = download_installer(asset, cancelled)
+            except UpdateInstallError as exc:
+                error = str(exc)
+            except Exception:
+                error = "The installer could not be prepared. Try again or open the release page."
+            if cancelled.is_set():
+                if path is not None:
+                    _discard_installer(path)
+                return
+            try:
+                self.install_completed.emit(cancelled, path, error)
+            except RuntimeError:
+                if path is not None:
+                    _discard_installer(path)
+
+        threading.Thread(target=work, name="CzernyScope-update-download", daemon=True).start()
+
+    @Slot(object, object, str)
+    def _install_completed(self, cancelled, path, error):
+        if self.closed or self.install_cancel is not cancelled:
+            if path is not None:
+                _discard_installer(path)
+            return
+        self.install_cancel = None
+        self.install_button.setEnabled(True)
+        if error or path is None:
+            self.hint.setText(error or "The installer download was canceled.")
+            return
+        if (self._acquisition_busy() or self.window.dialogs.difference((self.dialog,))
+                or QApplication.activeModalWidget() is not None):
+            _discard_installer(path)
+            self.hint.setText("CzernyScope is busy. Finish the active work and try the update again.")
+            return
+        try:
+            started = launch_installer(path)
+        except (RuntimeError, OSError):
+            started = False
+        if not started:
+            _discard_installer(path)
+            self.hint.setText("Could not start Windows Setup. Try again or open the release page.")
+            return
+        self.dialog.accept()
+        self.window.close()
+
+    def _cancel_install(self):
+        if self.install_cancel is not None:
+            self.install_cancel.set()
+            self.install_cancel = None
+
     def shutdown(self):
         self.closed = True
+        self._cancel_install()
         self.schedule.stop()
         self.retry.stop()
         self.pending = None

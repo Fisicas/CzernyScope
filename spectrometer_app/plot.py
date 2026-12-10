@@ -6,7 +6,7 @@ import time
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.collections import LineCollection
-from matplotlib.colors import to_rgb
+from matplotlib.colors import to_hex, to_rgb
 from matplotlib.figure import Figure
 from matplotlib.image import AxesImage
 from matplotlib.patheffects import Normal, Stroke
@@ -102,7 +102,8 @@ class SpectrumPlot(FigureCanvasQTAgg):
         self.axes.add_image(self.wavelength_strip)
         self.history = LineCollection([], linewidths=0.8, zorder=2)
         self.axes.add_collection(self.history)
-        (self.trace,) = self.axes.plot([], [], color=TRACE_COLOR, linewidth=1.3, zorder=3)
+        self.trace_color = TRACE_COLOR
+        (self.trace,) = self.axes.plot([], [], color=self.trace_color, linewidth=1.3, zorder=3)
         self.wavelength_trace = LineCollection([], linewidths=1.4, capstyle="round", zorder=3.1, visible=False)
         self.axes.add_collection(self.wavelength_trace, autolim=False)
         self.saturated_trace = LineCollection([], colors=SATURATION_COLOR, linewidths=2.1, zorder=3.5)
@@ -292,9 +293,15 @@ class SpectrumPlot(FigureCanvasQTAgg):
     def _draw_wavelength_colors(self):
         self.wavelength_strip.set_visible(self.wavelength_colors and self.latest is not None)
 
+    def set_trace_color(self, color):
+        self.trace_color = to_hex(color)
+        if not self.trace_wavelength_colors:
+            self.trace.set_color(self.trace_color)
+            self.draw_idle()
+
     def set_trace_wavelength_colors(self, enabled):
         self.trace_wavelength_colors = enabled
-        self.trace.set_color(AXIS_LABEL_COLOR if enabled else TRACE_COLOR)
+        self.trace.set_color(AXIS_LABEL_COLOR if enabled else self.trace_color)
         saturation_outline = [Stroke(linewidth=3.4, foreground=SATURATION_OUTLINE), Normal()]
         self.saturated_trace.set_path_effects(saturation_outline if enabled else [])
         self.saturated_points.set_edgecolor(SATURATION_OUTLINE if enabled else "face")

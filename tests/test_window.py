@@ -10,9 +10,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QPoint, QSettings, Qt, QTimer
+from PySide6.QtGui import QColor, QContextMenuEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialogButtonBox
+from PySide6.QtWidgets import QApplication, QColorDialog, QDialogButtonBox
 
 from spectrometer_app import hardware
 from spectrometer_app.core import InstrumentInfo
@@ -129,7 +130,7 @@ def test_demo_capture_dark_and_display(tmp_path):
             dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).click()
 
         QTimer.singleShot(50, start_dark)
-        window.dark_button.click()
+        window.dark_options_action.trigger()
         until(app, lambda: window.calibrating and window.dark_progress_group.isVisible())
         until(app, lambda: window.dark_progress.value() > 0)
         assert "/300 scans" in window.dark_progress_text.text()
@@ -217,6 +218,49 @@ def test_demo_capture_dark_and_display(tmp_path):
         close_window(app, reopened)
 
 
+@pytest.mark.parametrize("initially_live", [True, False], ids=["live", "paused"])
+def test_one_click_dark_collection_preserves_live_state(tmp_path, monkeypatch, initially_live):
+    app = QApplication.instance() or QApplication([])
+    window = SpectrumWindow(tmp_path, "Maya2000Pro")
+    window.show()
+    unexpected_dialogs = []
+
+    def reject_dialog(dialog):
+        unexpected_dialogs.append(dialog.windowTitle())
+        return 0
+
+    monkeypatch.setattr(DarkSessionDialog, "exec", reject_dialog)
+    try:
+        until(app, lambda: window.is_live and window.plot.latest is not None)
+        enter_with_return(window.integration, "80 ms")
+        until(app, lambda: window.plot.latest.integration_us == 80_000)
+        if not initially_live:
+            window.live_button.click()
+            until(app, lambda: not window.is_live)
+        before = window.plot.latest
+
+        window.dark_button.click()
+        assert not unexpected_dialogs
+        assert window.calibrating
+        until(app, lambda: not window.calibrating and "Dark library saved" in window.statusBar().currentMessage(),
+              timeout=32)
+        assert "Uncover" in window.statusBar().currentMessage()
+        assert app.activeModalWidget() is None
+        profile = window.dark_inventory.active
+        assert profile.integration_us == tuple(range(10_000, 3_000_001, 10_000))
+        assert profile.averages == 1
+        assert profile.label is profile.temperature_c is profile.temperature_source is None
+
+        if initially_live:
+            completed = time.monotonic()
+            until(app, lambda: window.plot.latest.started_monotonic >= completed)
+            assert window.is_live and window.plot.latest.integration_us == 80_000
+        else:
+            assert not window.is_live and window.plot.latest is before
+    finally:
+        close_window(app, window)
+
+
 def test_display_controls_follow_each_attached_simulator(tmp_path):
     app = QApplication.instance() or QApplication([])
     window = SpectrumWindow(tmp_path, "Maya2000Pro")
@@ -269,6 +313,64 @@ def test_display_controls_follow_each_attached_simulator(tmp_path):
         assert not window.full_scale_button.isChecked()
     finally:
         close_window(app, window)
+
+
+def test_trace_color_swatch_and_plot_menu_save_display_preference(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    preference_file = str(tmp_path / "display.ini")
+
+    def test_settings(*_):
+        return QSettings(preference_file, QSettings.Format.IniFormat)
+
+    responses = iter((QColor(), QColor("#facc81"), QColor("#adcfba")))
+    picker_colors = []
+
+    def choose_color(initial, _parent, _title):
+        picker_colors.append(initial.name())
+        return next(responses)
+
+    monkeypatch.setattr("spectrometer_app.window.QSettings", test_settings)
+    monkeypatch.setattr(QColorDialog, "getColor", choose_color)
+    window = SpectrumWindow(tmp_path, "Maya2000Pro")
+    window.show()
+    try:
+        until(app, lambda: window.plot.latest is not None)
+        window.live_button.click()
+        until(app, lambda: not window.is_live)
+        held = window.plot.latest
+        window.trace_color_action.setChecked(True)
+        window.trace_color_swatch.click()
+        assert window.trace_color_action.isChecked()
+        assert not test_settings().contains("display/trace_color")
+        QTest.mouseClick(window.trace_color_swatch, Qt.MouseButton.LeftButton)
+        assert not window.trace_color_action.isChecked()
+        assert window.plot.trace.get_color() == "#facc81"
+
+        point = window.plot.rect().center()
+        QApplication.sendEvent(window.plot, QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse, point, window.plot.mapToGlobal(point),
+        ))
+        assert window.plot.context_menu.isVisible()
+        assert window.trace_color_picker_action in window.plot.context_menu.actions()
+        assert window.trace_color_picker_action in window.display_menu.actions()
+        window.plot.context_menu.hide()
+        window.trace_color_picker_action.trigger()
+        assert window.plot.trace.get_color() == "#adcfba"
+        assert window.plot.latest is held
+        assert picker_colors == ["#57deff", "#57deff", "#facc81"]
+        assert test_settings().value("display/trace_color") == "#adcfba"
+    finally:
+        close_window(app, window)
+
+    reopened = SpectrumWindow(tmp_path, "USB650")
+    reopened.show()
+    try:
+        until(app, lambda: reopened.plot.latest is not None)
+        assert reopened.plot.trace.get_color() == "#adcfba"
+        actual_icon = reopened.trace_color_swatch.icon().pixmap(12, 12).toImage()
+        assert actual_icon.pixelColor(6, 6).name() == "#adcfba"
+    finally:
+        close_window(app, reopened)
 
 
 def test_maya_starts_in_documented_display_range(tmp_path, monkeypatch):
