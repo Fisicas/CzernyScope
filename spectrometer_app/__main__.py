@@ -56,15 +56,17 @@ def main():
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
-    from .window import SpectrumWindow
+    from .startup import Startup
 
     app = QApplication([])
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(__version__)
     app.setWindowIcon(QIcon(str(Path(__file__).with_name("assets") / "spectrometer-live.ico")))
-    window = SpectrumWindow(options.data_dir.expanduser().resolve(), options.demo)
-    window.show()
-    return app.exec()
+    startup = Startup(app, options.data_dir.expanduser(), options.demo)
+    startup.start()
+    result = app.exec()
+    startup.loader.wait()
+    return result
 
 
 if __name__ == "__main__":

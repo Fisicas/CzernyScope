@@ -232,7 +232,9 @@ class Requests(QObject):
 
 
 class SpectrumWindow(QMainWindow):
-    def __init__(self, data_directory: Path, demo: str | None = None):
+    acquisition_started = Signal()
+
+    def __init__(self, data_directory: Path, demo: str | None = None, *, defer_acquisition=False):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.resize(1200, 850)
@@ -266,23 +268,30 @@ class SpectrumWindow(QMainWindow):
         self.requests = Requests(self)
         self.display_settings = QSettings(APP_NAME, APP_NAME)
         self.updates = UpdateController(self)
+        self.thread = None
+        self._startup_demo = demo
 
         self._build_ui()
         self._build_menus()
-        self._start_worker()
         self._update_controls()
         self.statusBar().showMessage("Choose an instrument and connect.")
-        if demo is not None:
-            self.devices.addItem(f"Demo · {demo}", demo)
-            self._toggle_device()
-        else:
-            self._scan()
-            self.updates.start()
 
         self.plot_timer = QTimer(self)
         self.plot_timer.setInterval(230)
         self.plot_timer.timeout.connect(self._age_plot)
         self.plot_timer.start()
+        if not defer_acquisition:
+            self.start_acquisition()
+
+    def start_acquisition(self):
+        if self.thread is not None:
+            return
+        self._start_worker()
+        if self._startup_demo is not None:
+            self._open_demo(self._startup_demo)
+        else:
+            self._scan()
+            self.updates.start()
 
     def _build_ui(self):
         shell = QWidget()
@@ -729,6 +738,7 @@ class SpectrumWindow(QMainWindow):
             (self.thread.finished, self.close),
         ):
             signal.connect(slot)
+        self.thread.started.connect(self.acquisition_started, Qt.ConnectionType.QueuedConnection)
         self.thread.start()
 
     def _scan(self):
@@ -1299,7 +1309,7 @@ class SpectrumWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.updates.shutdown()
-        if self.thread.isRunning():
+        if self.thread is not None and self.thread.isRunning():
             event.ignore()
             if not self.closing:
                 self.closing = True

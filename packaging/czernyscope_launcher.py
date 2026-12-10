@@ -12,12 +12,14 @@ from spectrometer_app.__main__ import main
 
 def _smoke(report: Path) -> int:
     from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
     import libusb_package
     import seabreeze
     import usb
 
     from spectrometer_app import APP_NAME, __version__, window
     from spectrometer_app.hardware import _usb_backend
+    from spectrometer_app.startup import StartupSplash
 
     class SmokeWindow(window.SpectrumWindow):
         def __init__(self, *args, **kwargs):
@@ -36,7 +38,10 @@ def _smoke(report: Path) -> int:
 
         def _record_frame(self):
             frame = self.plot.latest
-            if frame is None:
+            if frame is None or not self.isVisible() or any(
+                isinstance(widget, StartupSplash) and widget.isVisible()
+                for widget in QApplication.topLevelWidgets()
+            ):
                 return
             self.smoke_timer.stop()
             try:
