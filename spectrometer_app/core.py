@@ -215,6 +215,7 @@ def acquire_frame(
     subtract_dark: bool = False,
     scans_to_average: int = 1,
     cancelled: Callable[[], bool] | None = None,
+    keep_completed: bool = False,
 ) -> Frame:
     if not isinstance(integration_us, (int, np.integer)) or not device.info.supports_integration(integration_us):
         raise ValueError(f"The instrument does not support an integration time of {integration_us} µs.")
@@ -235,18 +236,22 @@ def acquire_frame(
     if cancelled is not None and cancelled():
         raise CancelledError
     started_at = datetime.now(timezone.utc)
-    started_monotonic = time.monotonic()
+    # Python 3.12 on Windows can quantize monotonic() to 15.625 ms.
+    # Use the same high-resolution counter for reads, scheduling and plot age.
+    started_monotonic = time.perf_counter()
     constituents = None if scans_to_average == 1 else np.empty((scans_to_average, wavelengths_nm.size))
     for scan in range(scans_to_average):
+        if scan and cancelled is not None and cancelled():
+            raise CancelledError
         counts = device.read_counts()
-        if cancelled is not None and cancelled():
+        if cancelled is not None and cancelled() and not (keep_completed and scan + 1 == scans_to_average):
             raise CancelledError
         raw_counts = _read_only_vector(counts, "Spectrum counts")
         if raw_counts.shape != wavelengths_nm.shape:
             raise ValueError(f"Detector scan {scan + 1} length differs from its wavelength calibration.")
         if constituents is not None:
             constituents[scan] = raw_counts
-    acquired_monotonic = time.monotonic()
+    acquired_monotonic = time.perf_counter()
     acquired_at = datetime.now(timezone.utc)
     if constituents is not None:
         raw_counts = np.mean(constituents, axis=0)
@@ -259,7 +264,7 @@ def acquire_frame(
     if subtract_dark and dark_record is not None:
         corrected_counts = raw_counts - dark_record.counts
         corrected_counts.setflags(write=False)
-    if cancelled is not None and cancelled():
+    if not keep_completed and cancelled is not None and cancelled():
         raise CancelledError
     return Frame(
         device.info,
@@ -908,11 +913,15 @@ class SpectrumFiles:
     details: Path
 
 
+def export_slug(title: str) -> str:
+    ascii_title = unicodedata.normalize("NFKD", title).encode("ascii", errors="ignore").decode("ascii")
+    return re.sub(r"[^A-Za-z0-9]+", "_", ascii_title).strip("_") or "spectrum"
+
+
 def _pair_export_paths(
     frame: Frame, directory: Path, title: str, sequence: int | None, identity: bool
 ) -> SpectrumFiles:
-    ascii_title = unicodedata.normalize("NFKD", title).encode("ascii", errors="ignore").decode("ascii")
-    slug = re.sub(r"[^A-Za-z0-9]+", "_", ascii_title).strip("_") or "spectrum"
+    slug = export_slug(title)
     stamp = _timestamp_for_filename(frame.started_at)
     sequence_token = f"_{sequence:04d}" if sequence is not None else ""
     unique = uuid.uuid4().hex[:10]
@@ -1097,14 +1106,16 @@ def save_spectrum_pair(
 class RepeatSchedule:
     """Capture immediately, then space read starts by at least the requested interval."""
 
-    def __init__(self, count: int, interval_s: float, start_monotonic: float | None = None) -> None:
-        if not isinstance(count, int) or count <= 0 or not math.isfinite(interval_s) or interval_s <= 0:
-            raise ValueError("Repeat count and interval must be positive.")
+    def __init__(self, count: int | None, interval_s: float, start_monotonic: float | None = None) -> None:
+        if count is not None and (type(count) is not int or count <= 0):
+            raise ValueError("Specify a positive count or record until stopped.")
+        if not math.isfinite(interval_s) or interval_s < 0:
+            raise ValueError("The minimum interval must be finite and nonnegative.")
         self.count = count
         self.interval_s = interval_s
         self.run_id = uuid.uuid4().hex
-        self.saved = 0
-        self.start_monotonic = time.monotonic() if start_monotonic is None else start_monotonic
+        self.acquired = 0
+        self.start_monotonic = time.perf_counter() if start_monotonic is None else start_monotonic
         if not math.isfinite(self.start_monotonic):
             raise ValueError("The repeat schedule needs a finite start time.")
         self._next_due = self.start_monotonic
@@ -1115,19 +1126,19 @@ class RepeatSchedule:
 
     @property
     def scheduled_offset_s(self) -> float:
-        return self.saved * self.interval_s
+        return self.acquired * self.interval_s
 
     @property
     def done(self) -> bool:
-        return self.saved == self.count
+        return self.acquired == self.count
 
     def due(self, now: float) -> bool:
         return not self.done and math.isfinite(now) and now >= self._next_due
 
-    def record_saved(self, started_monotonic: float) -> None:
+    def record_acquired(self, started_monotonic: float) -> None:
         if not self.due(started_monotonic):
-            raise ValueError("The saved exposure started before its scheduled time or the run is complete.")
-        self.saved += 1
+            raise ValueError("The exposure started before its scheduled time or the run is complete.")
+        self.acquired += 1
         self._next_due = started_monotonic + self.interval_s
 
 

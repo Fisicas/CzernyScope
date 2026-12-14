@@ -353,7 +353,7 @@ class UpdateController(QObject):
         return self._acquisition_busy() or bool(self.window.dialogs) or QApplication.activeModalWidget() is not None
 
     def _acquisition_busy(self):
-        return (self.window.capturing or self.window.calibrating or self.window.armed is not None
+        return (self.window.capturing or self.window.calibrating
                 or getattr(self.window, "connecting", False) or getattr(self.window, "closing", False))
 
     def _deliver(self):

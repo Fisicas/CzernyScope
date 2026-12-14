@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -25,11 +24,13 @@ from .fields import QuantityField
 from .plot import TRACE_COLOR, SpectrumPlot
 from .quantities import format_exposure, format_number, format_quantity
 from .updates import UpdateController
-from .worker import AcquisitionWorker, Capture, DarkInventory
+from .recording import Capture, CaptureUpdate
+from .recording_bar import RecordingBar
+from .worker import AcquisitionWorker, DarkInventory
 
 
 DEFAULT_SERIES_COUNT = 10
-DEFAULT_SERIES_INTERVAL_S = 0.5
+OPTIONAL_INTERVAL_S = 0.5
 TRACE_COLOR_SETTING = "display/trace_color"
 
 
@@ -248,12 +249,14 @@ class SpectrumWindow(QMainWindow):
         self.data_directory = data_directory
         self.directory = data_directory / "Spectra"
         self.info = None
-        self.armed = None
+        self.in_series = self.stopping = False
         self.is_live = False
         self.capturing = False
         self.calibrating = False
         self.connecting = False
         self.closing = False
+        self.close_save_error = None
+        self.series_folder = None
         self.warned_darks = set()
         self.auto_pending = False
         self.last_saved = None
@@ -413,37 +416,34 @@ class SpectrumWindow(QMainWindow):
         layout.addWidget(self.location)
         layout.addWidget(self.path_label)
         self.count = QuantityField("spectra", 2, 9999, DEFAULT_SERIES_COUNT, examples="10 spectra or 1e2", whole=True)
-        self.count.setAccessibleName("Repeated capture count")
-        self.count.setToolTip("Number of new spectra to save in an armed series.")
+        self.count.setAccessibleName("Spectra in series")
+        self.count.setToolTip("Each spectrum uses the current integration time and scans to average.")
+        self.until_stopped = QCheckBox("Until stopped")
+        self.timing = QComboBox()
+        self.timing.setAccessibleName("Series timing")
+        self.timing.addItems(["As fast as possible", "Minimum interval"])
+        self.timing.setToolTip("Save every completed spectrum or set a minimum time between read starts.")
         self.interval = QuantityField(
-            "s", 0.1, 86_400, DEFAULT_SERIES_INTERVAL_S, examples="0.5 s, 500 ms, or 0.5 min"
+            "s", 0.1, 86_400, OPTIONAL_INTERVAL_S, examples="0.5 s, 500 ms, or 0.5 min"
         )
-        self.interval.setAccessibleName("Repeated capture interval")
+        self.interval.setAccessibleName("Minimum start-to-start interval")
         self.interval.setToolTip("Minimum time between the first scans of successive saved spectra.")
         self.count.validityChanged.connect(self._update_controls)
         self.interval.validityChanged.connect(self._update_controls)
-        series = QHBoxLayout()
-        series.setSpacing(7)
-        for field, name in ((self.count, "Spectra in series"), (self.interval, "Interval")):
-            group = QVBoxLayout()
-            group.setSpacing(3)
-            group.addWidget(label(name))
-            group.addWidget(field)
-            series.addLayout(group, 1)
-        layout.addLayout(series)
+        self.until_stopped.toggled.connect(self._update_controls)
+        self.timing.currentIndexChanged.connect(self._update_controls)
+        layout.addWidget(label("Series length"))
+        layout.addLayout(row(self.count, self.until_stopped))
+        layout.addWidget(label("Series timing"))
+        layout.addWidget(self.timing)
+        layout.addWidget(self.interval)
         self.capture_status = label("", wrap=True)
         self.capture_status.hide()
         layout.addWidget(self.capture_status)
-        self.start_button = QPushButton("Start measurements")
-        self.start_button.setProperty("role", "primary")
-        self.start_button.setIcon(action_icon("play", "#14251b"))
-        self.start_button.setToolTip("Start saving the named measurement armed above.")
-        self.start_button.clicked.connect(self._start_armed)
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setToolTip("Disarm this measurement or stop saving the remaining series.")
-        self.cancel_button.clicked.connect(self._cancel_capture)
-        self.cancel_button.hide()
-        layout.addLayout(row(self.start_button, self.cancel_button))
+        self.open_series = QPushButton("Open series folder")
+        self.open_series.clicked.connect(self._open_series)
+        self.open_series.hide()
+        layout.addWidget(self.open_series)
         layout.addStretch()
         return sidebar
 
@@ -524,10 +524,9 @@ class SpectrumWindow(QMainWindow):
         self.save_button.setIcon(action_icon("save"))
         self.save_button.setToolTip("Save raw and corrected CSV files from the next exposure.")
         self.save_button.clicked.connect(self._save_next)
-        self.repeat_button = QPushButton("Repeat save")
+        self.repeat_button = QPushButton("Start series")
         self.repeat_button.setIcon(action_icon("repeat"))
-        self.repeat_button.setToolTip("Arm a series. Start it from the Save spectra panel.")
-        self.repeat_button.clicked.connect(self._arm_repeat)
+        self.repeat_button.clicked.connect(self._toggle_series)
         self.auto_y_button = QPushButton("Auto Y")
         self.auto_y_button.setCheckable(True)
         self.auto_y_button.setToolTip("Fit the vertical scale to each new spectrum in the current wavelength window.")
@@ -562,6 +561,9 @@ class SpectrumWindow(QMainWindow):
             (self.live_button, self.save_button, self.repeat_button),
             (self.auto_y_button, self.fit_y_button, self.fit_both_button, self.full_scale_button, self.display_button),
         ))
+        self.recording_bar = RecordingBar()
+        self.recording_bar.open_requested.connect(self._open_recorded_path)
+        layout.addWidget(self.recording_bar)
         plot_layout.addWidget(self.plot)
         layout.addWidget(plot_frame, 1)
         self.fit_y_button.clicked.connect(self.plot.fit_y)
@@ -603,17 +605,16 @@ class SpectrumWindow(QMainWindow):
     def _build_menus(self):
         file = self.menuBar().addMenu("&File")
         self.save_action = self._add_action(file, "Save next spectrum", self._save_next, "Ctrl+S")
-        self.arm_action = self._add_action(file, "Arm single spectrum", self._arm_single)
-        self.repeat_action = self._add_action(file, "Arm repeated save", self._arm_repeat, "Ctrl+Shift+S")
-        self.start_action = self._add_action(file, "Start armed measurements", self._start_armed, "Ctrl+Return")
+        self.repeat_action = self._add_action(file, "Start series", self._toggle_series, "Ctrl+Shift+S")
+        self.repeat_action.setAutoRepeat(False)
         file.addSeparator()
-        self._add_action(file, "Choose output folder…", self._choose_directory)
+        self.folder_action = self._add_action(file, "Choose output folder…", self._choose_directory)
         self._add_action(file, "Open output folder", self._open_directory)
         file.addSeparator()
         self._add_action(file, "Exit", self.close, "Ctrl+Q")
         edit = self.menuBar().addMenu("&Edit")
         self._add_action(edit, "Edit measurement title", self._focus_title, "Ctrl+L")
-        self._add_action(edit, "Reset series to 10 spectra every 0.5 s", self._reset_series)
+        self.reset_action = self._add_action(edit, "Reset series to 10 spectra as fast as possible", self._reset_series)
         view = self.menuBar().addMenu("&View")
         view.setToolTipsVisible(True)
         self.live_action = self._add_action(view, "Pause or resume live view", self._toggle_live, "Space")
@@ -636,8 +637,9 @@ class SpectrumWindow(QMainWindow):
         self.range_actions["auto"].setToolTip("Use documented spectral channels and supported dark-derived limits.")
         self.range_actions["manual"].setToolTip("Enter the lower and upper wavelengths to display in nanometers.")
         self.range_actions["full"].setToolTip("Show all returned channels, including detector edges and padding.")
-        self.trace_color_picker_action = self._add_action(self.display_menu, "Trace color…", self._choose_trace_color)
-        self.trace_color_picker_action.setToolTip("Choose a solid color for the displayed spectrum.")
+        self.trace_color_picker_action = self._add_action(view, "Solid trace color…", self._choose_trace_color)
+        self.trace_color_picker_action.setToolTip("Choose a solid trace color and switch off wavelength coloring.")
+        self.display_menu.addAction(self.trace_color_picker_action)
         self.plot.context_menu.addSeparator()
         self.plot.context_menu.addAction(self.trace_color_picker_action)
         self.trace_color_swatch.setDefaultAction(self.trace_color_picker_action)
@@ -646,6 +648,7 @@ class SpectrumWindow(QMainWindow):
         self.trace_color_action.setCheckable(True)
         self.trace_color_action.setToolTip("Color the current trace with approximate hues for 380–780 nm.")
         self.trace_color_action.toggled.connect(self.plot.set_trace_wavelength_colors)
+        self.trace_color_action.setChecked(True)
         self.color_action = QAction("Wavelength color guide", self)
         self.color_action.setCheckable(True)
         self.color_action.setToolTip("Show an approximate color strip for visible wavelengths at the base of the plot.")
@@ -788,7 +791,7 @@ class SpectrumWindow(QMainWindow):
     def _device_closed(self):
         self.connecting = False
         self.info = None
-        self.armed = None
+        self.in_series = self.stopping = False
         self.capturing = self.calibrating = self.is_live = self.auto_pending = False
         self.identity.clear()
         self.subtitle.setText("No instrument connected")
@@ -966,82 +969,100 @@ class SpectrumWindow(QMainWindow):
         except (OSError, AttributeError) as exc:
             self._error("Open output folder", str(exc))
 
+    def _open_series(self):
+        if self.series_folder is not None:
+            self._open_recorded_path(self.series_folder)
+
+    @Slot(object)
+    def _open_recorded_path(self, path):
+        try:
+            os.startfile(path)
+        except (OSError, AttributeError) as exc:
+            self._error("Open recording", str(exc))
+
     def _reset_series(self):
-        if not self.capturing and self.armed is None:
+        if not self.capturing:
+            self.until_stopped.setChecked(False)
+            self.timing.setCurrentIndex(0)
             self.count.setValue(DEFAULT_SERIES_COUNT)
-            self.interval.setValue(DEFAULT_SERIES_INTERVAL_S)
+            self.interval.setValue(OPTIONAL_INTERVAL_S)
 
-    def _arm_single(self):
-        if self.integration.commit() and self.averages.commit():
-            self._arm(1, 0)
+    def _save_next(self):
+        if self.capturing and not self.in_series:
+            self._cancel_capture()
+        elif not self.capturing:
+            self._start_capture(1, 0)
 
-    def _arm_repeat(self):
-        if self.integration.commit() and self.averages.commit() and self.count.commit() and self.interval.commit():
-            self._arm(self.count.value(), self.interval.value())
+    def _toggle_series(self):
+        if self.capturing:
+            if self.in_series:
+                self._cancel_capture()
+            return
+        continuous = self.until_stopped.isChecked()
+        timed = self.timing.currentIndex() == 1
+        if not continuous and not self.count.commit():
+            return
+        if timed and not self.interval.commit():
+            return
+        self._start_capture(None if continuous else self.count.value(), self.interval.value() if timed else 0)
 
-    def _arm(self, count, interval):
+    def _start_capture(self, count, interval):
         if self.info is None or self.capturing or self.calibrating or self.connecting:
+            return
+        if not self.integration.commit() or not self.averages.commit():
             return
         title = self.title.text().strip()
         if not title:
             self.title.setFocus()
             return
-        self.armed = Capture(self.directory, title, count, interval)
-        cadence = f"{format_number(count)} spectra · every {format_quantity(interval, 's')}" if count > 1 else "1 spectrum"
-        self.capture_status.setText(f"Armed · {title}\n{cadence}")
-        self.capture_status.show()
-        self._update_controls()
-        QTimer.singleShot(0, self, lambda: self.sidebar.ensureWidgetVisible(self.start_button))
-
-    def _save_next(self):
-        if self.armed is None:
-            self._arm_single()
-            self._start_armed()
-
-    def _start_armed(self):
-        if self.armed is None or self.capturing or self.calibrating or self.connecting:
-            return
-        if not self.integration.commit() or not self.averages.commit():
-            return
-        scans = self.averages.value()
-        nominal_s = scans * self.integration.value() / 1000
-        if self.armed.count > 1 and nominal_s >= self.armed.interval_s:
-            self.statusBar().showMessage(
-                f"Each spectrum uses {format_quantity(nominal_s, 's')} of programmed integration. "
-                "Actual spacing may exceed the requested interval.",
-                8000,
-            )
-        self.capturing = True
-        self.capture_status.setText(f"Starting · {self.armed.title}")
+        capture = Capture(
+            self.directory, title, count, interval,
+            interpolate_pixels=self.pixels.isChecked() and self.interpolate.isChecked(),
+            scans_to_average=self.averages.value(),
+        )
+        self.in_series = capture.series
+        self.open_series.hide()
+        self.capture_status.setToolTip("")
+        self.stopping = False
+        self.recording_bar.begin(capture)
+        self._capture_changed(CaptureUpdate(f"Starting · {title}"))
         self.worker.request_immediate_read_stop()
-        self.requests.capture.emit(replace(
-            self.armed, interpolate_pixels=self.pixels.isChecked() and self.interpolate.isChecked(),
-            scans_to_average=scans,
-        ))
-        self.armed = None
-        self._update_controls()
+        self.requests.capture.emit(capture)
 
     def _cancel_capture(self):
-        if self.capturing:
+        if self.capturing and not self.stopping:
+            self.stopping = True
             self.worker.request_immediate_read_stop()
             self.requests.cancel_capture.emit()
-        else:
-            self.armed = None
-            self.capture_status.hide()
+            self.recording_bar.show_stopping()
+            self.statusBar().showMessage("Stopping after the current read and saving completed spectra…")
             self._update_controls()
 
-    @Slot(str, bool)
-    def _capture_changed(self, status, active):
-        self.capturing = active
-        self.capture_status.setText(status)
-        self.capture_status.setVisible(bool(status))
-        self._update_controls()
+    @Slot(object)
+    def _capture_changed(self, update: CaptureUpdate):
+        previous = self.capturing, self.stopping
+        self.capturing = update.active
+        if not update.active:
+            self.stopping = self.in_series = False
+        elif update.phase == "finishing":
+            self.stopping = True
+        if not self.closing and not (self.stopping and update.phase == "recording"):
+            self.recording_bar.report(update)
+            self.capture_status.setText(update.status)
+            self.capture_status.setVisible(bool(update.status))
+            self.statusBar().showMessage(update.status, 0 if update.active else 12000)
+        if previous != (self.capturing, self.stopping):
+            self._update_controls()
 
     @Slot(object)
     def _saved(self, files):
         self.last_saved = files
-        companion = "identity companion" if files.corrected.name.endswith("_corrected_identity.csv") else "corrected CSV"
-        self.statusBar().showMessage(f"Saved raw CSV and {companion}", 5000)
+        self.recording_bar.saved(files)
+        self.capture_status.setToolTip(str(files.raw.parent))
+        if self.in_series:
+            self.series_folder = files.raw.parent
+            self.open_series.setToolTip(str(self.series_folder))
+            self.open_series.show()
 
     def _toggle_dark(self):
         if self.calibrating:
@@ -1058,7 +1079,7 @@ class SpectrumWindow(QMainWindow):
             self._start_dark(dialog.options())
 
     def _start_dark(self, options):
-        if self.info is None or self.connecting or self.capturing or self.calibrating or self.armed is not None:
+        if self.info is None or self.connecting or self.capturing or self.calibrating:
             return
         self.calibrating = True
         self._update_controls()
@@ -1152,7 +1173,8 @@ class SpectrumWindow(QMainWindow):
             "Upward amber triangles mark hot pixels. Downward teal triangles mark cold pixels. "
             "The flags come from a matching dark library. Saturation highlights mark channels that reached the raw detector ceiling. "
             "Right-click the plot to toggle the crosshair or place wavelength markers. "
-            "Use View to change the wavelength edges. Use Display to color the trace or show the wavelength color guide.",
+            "Use View to change the wavelength edges. The trace starts colored by wavelength. "
+            "Use Display to choose a solid trace color or show the wavelength color guide.",
             warning=False,
         )
 
@@ -1169,6 +1191,8 @@ class SpectrumWindow(QMainWindow):
 
     @Slot(str, str)
     def _error(self, title, detail):
+        if self.closing and title == "Save spectrum":
+            self.close_save_error = detail
         if not self.closing:
             if title == "Auto exposure":
                 self.auto_pending = False
@@ -1212,11 +1236,13 @@ class SpectrumWindow(QMainWindow):
             return
         available = self.info is not None and not self.connecting
         busy = self.capturing or self.calibrating
-        armed = self.armed is not None
-        editable = available and not busy and not armed
+        editable = available and not busy
         acquisition_valid = self.integration.has_valid_input() and self.averages.has_valid_input()
         can_save = editable and acquisition_valid and bool(self.title.text().strip())
-        can_repeat = can_save and self.count.has_valid_input() and self.interval.has_valid_input()
+        timed = self.timing.currentIndex() == 1
+        continuous = self.until_stopped.isChecked()
+        can_repeat = (can_save and (continuous or self.count.has_valid_input())
+                      and (not timed or self.interval.has_valid_input()))
         scan_ready = not available and not self.connecting
         for control in (self.scan_button, self.scan_action, self.devices, *self.demo_actions):
             control.setEnabled(scan_ready)
@@ -1229,13 +1255,18 @@ class SpectrumWindow(QMainWindow):
         )
         for control in (self.live_button, self.live_action):
             control.setEnabled(available and not busy)
-        for control in (self.save_button, self.save_action, self.arm_action):
-            control.setEnabled(can_save)
+        single = self.capturing and not self.in_series
+        self.save_action.setEnabled(can_save)
+        self.save_button.setEnabled(can_save or (single and not self.stopping))
+        self.save_button.setText("Cancel save" if single else "Save next")
+        self.save_button.setToolTip("Cancel the pending spectrum." if single else "Save the next spectrum pair.")
         for control in (self.repeat_button, self.repeat_action):
-            control.setEnabled(can_repeat)
-        for control in (self.start_button, self.start_action):
-            control.setEnabled(available and armed and not busy and acquisition_valid)
-        self.cancel_button.setVisible(armed or self.capturing)
+            control.setEnabled(can_repeat or (self.in_series and not self.stopping))
+            control.setText("Stop series" if self.in_series else "Start series")
+        self.repeat_button.setToolTip(
+            "Stop acquiring and finish pending writes." if self.in_series
+            else "Record a new series using the length and timing in Save spectra."
+        )
         self.integration.setEnabled(available and not busy)
         self.averages.setEnabled(available and not busy)
         self.subtract.setEnabled(available and not busy)
@@ -1251,10 +1282,15 @@ class SpectrumWindow(QMainWindow):
             else "Cover the fiber before clicking. The sweep takes one scan at each supported integration "
                  "from 10 to 3,000 ms and takes several minutes on a spectrometer."
         )
-        for control in (self.title, self.location, self.count, self.interval):
-            control.setEnabled(not busy and not armed)
+        for control in (self.title, self.location, self.folder_action, self.reset_action, self.until_stopped, self.timing):
+            control.setEnabled(not busy)
+        self.count.setEnabled(not busy and not continuous)
+        self.interval.setVisible(timed)
+        self.interval.setEnabled(not busy and timed)
         if available:
             text = "Dark session" if self.calibrating else "Live" if self.is_live else "Paused"
+            if self.capturing:
+                text = "Stopping" if self.stopping else "Recording" if self.in_series else "Saving"
             if "demo" in self.info.backend.casefold():
                 text = f"Simulation · {text}"
             self.live_state.setText(text)
@@ -1268,8 +1304,10 @@ class SpectrumWindow(QMainWindow):
             if not self.closing:
                 self.closing = True
                 self.setEnabled(False)
-                self.statusBar().showMessage("Closing the spectrometer after the current exposure…")
+                self.statusBar().showMessage("Closing after the current read and pending writes…")
                 self.worker.request_immediate_close()
                 self.requests.shutdown.emit()
         else:
+            if self.close_save_error:
+                QMessageBox.warning(None, "Save spectrum", self.close_save_error)
             event.accept()

@@ -96,6 +96,17 @@ class AveragingTests(unittest.TestCase):
         self.assertEqual(during_first.read_count, 1)
         library.find.assert_not_called()
 
+    def test_series_stop_keeps_only_complete_batches(self):
+        device = SequenceDevice()
+        with self.assertRaises(CancelledError):
+            acquire_frame(device, 20_000, scans_to_average=3, keep_completed=True,
+                          cancelled=lambda: device.read_count == 2)
+        self.assertEqual(device.read_count, 2)
+        finished = SequenceDevice()
+        frame = acquire_frame(finished, 20_000, scans_to_average=3, keep_completed=True,
+                              cancelled=lambda: finished.read_count == 3)
+        np.testing.assert_array_equal(frame.constituent_counts, SCAN_ROWS)
+
     def test_bad_scan_count_and_inconsistent_scan_lengths_are_rejected(self):
         device = SequenceDevice()
         for invalid in (0, True, 1.5, MAX_SCANS_TO_AVERAGE + 1):

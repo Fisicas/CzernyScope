@@ -13,20 +13,11 @@ from threading import Event
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
 from .core import (
-    DarkLibrary, DarkProfileSummary, DemoDevice, RepeatSchedule, UsableBounds, acquire_frame, infer_usable_bounds_nm,
-    save_spectrum_pair, suggest_integration_us,
+    DarkLibrary, DarkProfileSummary, DemoDevice, UsableBounds, acquire_frame, infer_usable_bounds_nm,
+    suggest_integration_us,
 )
 from .quantities import format_exposure
-
-
-@dataclass(frozen=True)
-class Capture:
-    directory: Path
-    title: str
-    count: int
-    interval_s: float
-    interpolate_pixels: bool = False
-    scans_to_average: int = 1
+from .recording import CaptureUpdate, Recording
 
 
 @dataclass(frozen=True)
@@ -52,7 +43,7 @@ class AcquisitionWorker(QObject):
     disconnected = Signal()
     frame_ready = Signal(object)
     live_changed = Signal(bool)
-    capture_changed = Signal(str, bool)
+    capture_changed = Signal(object)
     saved = Signal(object)
     dark_changed = Signal(str, bool)
     dark_progress = Signal(object)
@@ -77,8 +68,7 @@ class AcquisitionWorker(QObject):
         self._read_stop = Event()
         self._closing = Event()
         self.subtract_dark = False
-        self.capture = None
-        self.schedule = None
+        self.recording = None
         self.dark_session = None
         self.dark_requested_s = 0.0
         self.dark_state = DarkInventory((), None, None, None)
@@ -128,7 +118,7 @@ class AcquisitionWorker(QObject):
     def disconnect(self):
         self.timer.stop()
         self.set_live(False)
-        self._end_capture("Capture canceled")
+        self._end_capture("Stopped", stopped=True)
         self._cancel_dark()
         self._close_device()
 
@@ -222,31 +212,57 @@ class AcquisitionWorker(QObject):
         else:
             self.auto_remaining -= 1
 
+    @property
+    def capture(self):
+        return self.recording.capture if self.recording is not None else None
+
     @Slot(object)
     def start_capture(self, capture):
-        if self.device is None or self.capture is not None or self.dark_session is not None:
+        if self.capture is not None:
+            return
+        self._read_stop.clear()
+        if self.device is None or self.dark_session is not None or self._closing.is_set():
+            self.capture_changed.emit(CaptureUpdate("Capture unavailable", "failed"))
             return
         try:
             self._stop_auto()
-            self.schedule = RepeatSchedule(capture.count, capture.interval_s if capture.count > 1 else 1)
-            self.capture = capture
-            self.capture_changed.emit(f"Saving {capture.title} · 0/{capture.count}", True)
-            self.set_live(True)
+            self.recording = Recording(capture)
         except Exception as exc:
-            self.capture_changed.emit("", False)
+            self.capture_changed.emit(CaptureUpdate("Could not start capture", "failed"))
             self.error.emit("Start capture", str(exc))
+            return
+        # Recording drives the timer independently of the previous live/paused state.
+        self.capture_changed.emit(CaptureUpdate(f"Saving {capture.title}"))
+        self.timer.start(0)
 
     @Slot()
     def cancel_capture(self):
-        self._end_capture("Capture canceled")
+        self._end_capture("Stopped", stopped=True)
         self._read_stop.clear()
         if self.running:
             self.timer.start(0)
 
-    def _end_capture(self, message=""):
-        if self.capture is not None:
-            self.capture = self.schedule = None
-            self.capture_changed.emit(message, False)
+    def _end_capture(self, reason="", *, stopped=False):
+        run = self.recording
+        if run is None:
+            return
+        if run.pending:
+            self.capture_changed.emit(run.update("finishing", "Finishing"))
+        # Join only on this acquisition thread. No writer depends on Qt events.
+        for files in run.finish():
+            self.saved.emit(files)
+        self.recording = None
+        if run.error:
+            final = run.update("failed", "Export error")
+        elif stopped:
+            final = run.update("stopped", reason)
+        elif reason:
+            final = run.update("failed", reason)
+        else:
+            final = run.update("saved")
+        self.capture_changed.emit(final)
+        if run.error:
+            self.error.emit("Save spectrum", f"{run.error}\\n{run.progress()}")
 
     @Slot(object)
     def start_dark(self, options):
@@ -343,19 +359,42 @@ class AcquisitionWorker(QObject):
                 self.set_live(False)
                 self.error.emit("Restore live integration time", str(exc))
 
+    def _wait_for_recording(self):
+        run = self.recording
+        before = run.saved
+        for files in run.collect():
+            self.saved.emit(files)
+        if run.error:
+            self._end_capture()
+            if self.running:
+                self.timer.start(10)
+            return True
+        if run.full:
+            self.timer.start(5)
+            return True
+        if before != run.saved:
+            self.capture_changed.emit(run.update())
+        if not run.schedule.interval_s:
+            return False
+
+        # Timed series can still preview between scheduled reads. Leave enough
+        # time for a whole batch and collect outstanding writes during a wait.
+        until_due = run.schedule.next_due_monotonic - time.perf_counter()
+        nominal = self.integration_us * self.capture.scans_to_average / 1_000_000
+        if 0 < until_due <= max(self.read_elapsed_s, nominal) + 0.02:
+            wait_ms = max(1, math.ceil(until_due * 1000))
+            self.timer.start(min(wait_ms, 10) if run.pending else wait_ms)
+            return True
+        return False
+
     def _tick(self):
         if self.dark_session is not None:
             self._step_dark()
-        elif self.running and self.device is not None:
-            if self.schedule is not None:
-                until_due = self.schedule.next_due_monotonic - time.monotonic()
-                nominal_s = self.integration_us * self.capture.scans_to_average / 1_000_000
-                reserved = max(self.read_elapsed_s, nominal_s) + 0.02
-                if 0 < until_due <= reserved:
-                    self.timer.start(max(1, math.ceil(until_due * 1000)))
-                    return
+        elif self.device is not None and (self.running or self.recording is not None):
+            if self.recording is not None and self._wait_for_recording():
+                return
             self._step_live()
-        if self.dark_session is not None:
+        if self.dark_session is not None or self.recording is not None:
             self.timer.start(0)
         elif self.running and self.device is not None:
             self.timer.start(10)
@@ -383,6 +422,7 @@ class AcquisitionWorker(QObject):
             frame = acquire_frame(
                 self.device, self.integration_us, self.library, subtract_dark=self.subtract_dark,
                 scans_to_average=scans, cancelled=self._read_cancelled,
+                keep_completed=self.capture is not None and self.capture.series,
             )
         except CancelledError:
             return
@@ -391,15 +431,17 @@ class AcquisitionWorker(QObject):
             self._end_capture("Capture stopped")
             self.error.emit("Read spectrum", str(exc))
             return
-        if self._read_cancelled():
+        if self._read_cancelled() and (self.capture is None or not self.capture.series):
             return
-        now = time.monotonic()
+        now = time.perf_counter()
         self.read_elapsed_s = frame.acquired_monotonic - frame.started_monotonic
         if self.library.load_error != self.dark_failure:
             self.dark_failure = self.library.load_error
             if self.dark_failure:
                 self.dark_failed.emit(self.dark_failure)
-        if now - self.last_frame_emit >= 0.075:
+        final_read = (self.recording is not None and self.recording.schedule.due(frame.started_monotonic)
+                      and self.recording.schedule.acquired + 1 == self.capture.count)
+        if final_read or now - self.last_frame_emit >= 0.075:
             self.last_frame_emit = now
             self.frame_ready.emit(frame)
         if self.capture is not None:
@@ -416,9 +458,9 @@ class AcquisitionWorker(QObject):
                 self.error.emit("Auto exposure", str(exc))
 
     def _maybe_save(self, frame):
-        if not self.schedule.due(frame.started_monotonic):
+        run = self.recording
+        if not run.schedule.due(frame.started_monotonic):
             return
-        capture = self.capture
         if self.subtract_dark and frame.corrected_counts is None:
             self._end_capture("Capture stopped · no matching dark")
             self.error.emit(
@@ -427,17 +469,8 @@ class AcquisitionWorker(QObject):
                 "Collect a matching dark or turn off dark subtraction before saving.",
             )
             return
-        sequence = self.schedule.saved + 1
-        files = save_spectrum_pair(
-            frame, capture.directory, capture.title, interpolate_pixels=capture.interpolate_pixels,
-            run_id=self.schedule.run_id, sequence=sequence,
-            scheduled_offset_s=self.schedule.scheduled_offset_s,
-            scheduled_monotonic=self.schedule.next_due_monotonic,
-            run_started_monotonic=self.schedule.start_monotonic,
-        )
-        self.schedule.record_saved(frame.started_monotonic)
-        self.saved.emit(files)
-        if self.schedule.done:
-            self._end_capture(f"Saved {sequence} · {capture.title}")
+        run.submit(frame)
+        if run.schedule.done:
+            self._end_capture()
         else:
-            self.capture_changed.emit(f"Saving {capture.title} · {sequence}/{capture.count}", True)
+            self.capture_changed.emit(run.update(prefix="Waiting for disk" if run.full else ""))

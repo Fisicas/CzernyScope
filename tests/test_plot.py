@@ -35,7 +35,7 @@ def frame(profile="dark-1"):
     dark = np.ones_like(raw)
     flags = np.array([1, 0, -1, 0, 0, 0, -1], dtype=np.int8)
     now = datetime.now(timezone.utc)
-    elapsed = time.monotonic()
+    elapsed = time.perf_counter()
     return Frame(
         info=InstrumentInfo("Maya2000Pro", "test", "demo", 8_000, 3_000_000, 65535),
         wavelengths_nm=wavelengths,
@@ -53,7 +53,7 @@ def frame(profile="dark-1"):
 
 def test_interpolation_changes_only_drawn_counts_and_respects_edges(plot):
     first = frame()
-    second = replace(first, acquired_monotonic=time.monotonic())
+    second = replace(first, acquired_monotonic=time.perf_counter())
     plot.show_frame(first)
     plot.show_frame(second)
     np.testing.assert_array_equal(plot.trace.get_ydata(), first.corrected_counts)
@@ -117,7 +117,7 @@ def test_wavelength_modes_history_profile_break_and_color_footprint(plot):
     np.testing.assert_array_equal(colored[row, near_ir_x], plain[row, near_ir_x])
     plot.set_wavelength_colors(True)
 
-    plot.show_frame(replace(first, acquired_monotonic=time.monotonic()))
+    plot.show_frame(replace(first, acquired_monotonic=time.perf_counter()))
     assert len(plot.history.get_segments()) == 1
     plot.show_frame(frame(profile="dark-2"))
     assert len(plot.history.get_segments()) == 0
@@ -398,7 +398,7 @@ def test_persistence_starts_at_one_second_and_resets_on_averaging_change(plot):
     first = frame()
     assert plot.persistence_s == 1
     plot.show_frame(first)
-    plot.show_frame(replace(first, acquired_monotonic=time.monotonic()))
+    plot.show_frame(replace(first, acquired_monotonic=time.perf_counter()))
     assert len(plot.history.get_segments()) == 1
-    plot.show_frame(replace(first, scans_to_average=3, acquired_monotonic=time.monotonic()))
+    plot.show_frame(replace(first, scans_to_average=3, acquired_monotonic=time.perf_counter()))
     assert not plot.history.get_segments()

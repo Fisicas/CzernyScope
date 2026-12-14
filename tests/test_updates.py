@@ -24,7 +24,6 @@ def setup(tmp_path):
     window = QMainWindow()
     window.capturing = False
     window.calibrating = False
-    window.armed = None
     window.dialogs = set()
     settings = QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat)
     controller = updates.UpdateController(window, settings)
@@ -250,10 +249,6 @@ def test_update_dialog_defers_and_respects_skip(setup, monkeypatch):
     controller._deliver()
     assert controller.dialog is None
     window.calibrating = False
-    window.armed = object()
-    controller._deliver()
-    assert controller.dialog is None
-    window.armed = None
     controller._deliver()
     assert controller.dialog is not None and not controller.dialog.isModal()
     assert controller.dialog.findChild(QPlainTextEdit).toPlainText() == "<b>Plain notes</b>"

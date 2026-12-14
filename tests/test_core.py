@@ -241,8 +241,8 @@ class CoreTests(unittest.TestCase):
             self.assertFalse(schedule.done)
             self.assertFalse(schedule.due(early))
             with self.assertRaises(ValueError):
-                schedule.record_saved(early)
-            schedule.record_saved(actual)
+                schedule.record_acquired(early)
+            schedule.record_acquired(actual)
         self.assertTrue(schedule.done)
         self.assertIsNone(schedule.next_due_monotonic)
 

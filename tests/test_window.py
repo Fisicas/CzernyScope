@@ -4,6 +4,7 @@ import csv
 import math
 import os
 import time
+from threading import Event, get_ident
 from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -15,7 +16,7 @@ from PySide6.QtGui import QColor, QContextMenuEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QColorDialog, QDialogButtonBox
 
-from spectrometer_app import hardware
+from spectrometer_app import hardware, recording
 from spectrometer_app.core import InstrumentInfo
 from spectrometer_app.dialogs import DarkLibrariesDialog, DarkSessionDialog, WavelengthRangeDialog
 from spectrometer_app.window import SpectrumWindow
@@ -34,6 +35,11 @@ def until(app, predicate, timeout=8):
 def metadata(path):
     with path.open(encoding="utf-8", newline="") as stream:
         return {row[0][2:]: row[1] for row in csv.reader(stream) if row[0].startswith("# ")}
+
+
+def summary_rows(folder):
+    with (folder / "Series_summary.csv").open(encoding="utf-8", newline="") as stream:
+        return list(csv.DictReader(stream))
 
 
 def close_window(app, window):
@@ -59,7 +65,9 @@ def test_demo_capture_dark_and_display(tmp_path):
         until(app, lambda: window.plot.latest is not None and len(window.plot.frames) >= 2)
         assert window.windowTitle() == "CzernyScope"
         assert window.live_state.text() == "Simulation · Live"
-        assert (window.count.value(), window.interval.value(), window.averages.value()) == (10, 0.5, 1)
+        assert (window.count.value(), window.averages.value()) == (10, 1)
+        assert window.timing.currentText() == "As fast as possible" and window.interval.isHidden()
+        assert window.repeat_button.text() == "Start series" and not window.until_stopped.isChecked()
         assert window.persistence.value() == window.plot.persistence_s == 1
         assert not window.auto_y_button.isChecked()
         window.auto_y_button.click()
@@ -105,16 +113,21 @@ def test_demo_capture_dark_and_display(tmp_path):
         window.count.setText("2.5 spectra")
         assert not window.repeat_button.isEnabled()
         window.count.setText("3 spectra")
+        window.timing.setCurrentIndex(1)
         window.interval.setText("2.225e2 ms")
         window.repeat_button.click()
-        assert window.start_button.isEnabled() and "Armed · Repeat check" in window.capture_status.text()
+        assert window.capturing and window.repeat_button.text() == "Stop series"
+        assert not window.save_button.isEnabled() and not window.live_button.isEnabled()
         assert window.interval.text() == "0.22 s"
         assert window.is_live
-        window.start_button.click()
         until(app, lambda: not window.capturing and window.capture_status.text().startswith("Saved 3"))
-        series = sorted((metadata(path) for path in (window.directory / "Details").glob("*Repeat_check*.csv")),
+        folder = window.last_saved.raw.parent
+        assert folder.parent == window.directory and (folder / "Series_summary.csv").exists()
+        assert window.open_series.isVisible() and window.series_folder == folder
+        assert not window.in_series and window.repeat_button.isEnabled()
+        series = sorted((metadata(path) for path in (folder / "Details").glob("*Repeat_check*.csv")),
                         key=lambda row: int(row["sequence"]))
-        assert len(list(window.directory.glob("*Repeat_check*.csv"))) == 6
+        assert len(list(folder.glob("*Repeat_check*.csv"))) == 6
         assert len(series) == 3 and len({row["run_id"] for row in series}) == 1
         assert math.isclose(float(series[-1]["nominal_run_offset_s"]), 0.445)
         assert all(float(row["read_start_delay_from_due_s"]) >= 0 for row in series)
@@ -252,7 +265,7 @@ def test_one_click_dark_collection_preserves_live_state(tmp_path, monkeypatch, i
         assert profile.label is profile.temperature_c is profile.temperature_source is None
 
         if initially_live:
-            completed = time.monotonic()
+            completed = time.perf_counter()
             until(app, lambda: window.plot.latest.started_monotonic >= completed)
             assert window.is_live and window.plot.latest.integration_us == 80_000
         else:
@@ -274,7 +287,10 @@ def test_display_controls_follow_each_attached_simulator(tmp_path):
         assert window.full_scale_action in window.plot.context_menu.actions()
         view = next(action.menu() for action in window.menuBar().actions() if action.text() == "&View")
         assert window.full_scale_action in view.actions()
+        assert window.trace_color_action.isChecked()
+        assert window.plot.wavelength_trace.get_visible()
         assert window.trace_color_action in window.display_menu.actions()
+        assert window.trace_color_picker_action in view.actions()
         assert window.color_action in window.display_menu.actions()
         assert window.width() == 900
         for button in (window.full_scale_button, window.display_button):
@@ -290,7 +306,6 @@ def test_display_controls_follow_each_attached_simulator(tmp_path):
         window.live_button.click()
         until(app, lambda: not window.is_live)
         held = window.plot.latest
-        window.trace_color_action.trigger()
         assert window.plot.wavelength_trace.get_visible() and not window.plot.wavelength_strip.get_visible()
         window.color_action.trigger()
         window.trace_color_action.trigger()
@@ -338,7 +353,7 @@ def test_trace_color_swatch_and_plot_menu_save_display_preference(tmp_path, monk
         window.live_button.click()
         until(app, lambda: not window.is_live)
         held = window.plot.latest
-        window.trace_color_action.setChecked(True)
+        assert window.trace_color_action.isChecked()
         window.trace_color_swatch.click()
         assert window.trace_color_action.isChecked()
         assert not test_settings().contains("display/trace_color")
@@ -366,6 +381,11 @@ def test_trace_color_swatch_and_plot_menu_save_display_preference(tmp_path, monk
     reopened.show()
     try:
         until(app, lambda: reopened.plot.latest is not None)
+        assert reopened.trace_color_action.isChecked()
+        assert reopened.plot.wavelength_trace.get_visible()
+        assert not reopened.plot.wavelength_strip.get_visible()
+        reopened.trace_color_action.trigger()
+        assert not reopened.plot.wavelength_trace.get_visible()
         assert reopened.plot.trace.get_color() == "#adcfba"
         actual_icon = reopened.trace_color_swatch.icon().pixmap(12, 12).toImage()
         assert actual_icon.pixelColor(6, 6).name() == "#adcfba"
@@ -448,10 +468,10 @@ def test_averaged_series_and_cancel(tmp_path, monkeypatch):
 
         window.title.setText("Default cadence")
         window.repeat_button.click()
-        window.start_button.click()
         until(app, lambda: window.capture_status.text().startswith("Saved 10"), timeout=10)
-        assert len(list(window.directory.glob("*Default_cadence*.csv"))) == 20
-        details = window.directory / "Details"
+        folder = window.last_saved.raw.parent
+        assert len(list(folder.glob("*Default_cadence*.csv"))) == 20
+        details = folder / "Details"
         records = sorted(
             (metadata(path) for path in details.glob("*Default_cadence*.csv")),
             key=lambda data: int(data["sequence"]),
@@ -459,15 +479,26 @@ def test_averaged_series_and_cancel(tmp_path, monkeypatch):
         assert [int(record["sequence"]) for record in records] == list(range(1, 11))
         assert all(record["scans_to_average"] == "3" for record in records)
         starts = [float(record["read_start_offset_from_run_s"]) for record in records]
-        assert all(later - prior >= 0.5 for prior, later in zip(starts, starts[1:]))
+        assert all("nominal_run_offset_s" not in record for record in records)
+        assert starts[-1] - starts[0] < 4.5
+        rows = summary_rows(folder)
+        assert len(rows) == 10 and all(row["raw_saturated_scans"] == "1" for row in rows)
+        assert rows[0]["start_to_start_s"] == "" and float(rows[0]["elapsed_s"]) == 0
+        for i, row in enumerate(rows):
+            assert row["run_id"] == records[i]["run_id"]
+            assert row["scans_to_average"] == "3" and float(row["minimum_interval_s"]) == 0
+            assert float(row["elapsed_s"]) == pytest.approx(starts[i] - starts[0])
+            if i:
+                assert float(row["start_to_start_s"]) == pytest.approx(starts[i] - starts[i - 1])
 
         window.title.setText("Readout limited")
         window.count.setValue(3)
+        window.timing.setCurrentIndex(1)
         window.interval.setValue(0.1)
         window.repeat_button.click()
-        window.start_button.click()
         until(app, lambda: window.capture_status.text().startswith("Saved 3"))
-        assert len(list(details.glob("*Readout_limited*.csv"))) == 3
+        assert window.last_saved.raw.parent != folder
+        assert len(list(window.last_saved.details.parent.glob("*Readout_limited*.csv"))) == 3
 
         window.averages.setValue(100)
         window.title.setText("Cancelled mean")
@@ -475,8 +506,181 @@ def test_averaged_series_and_cancel(tmp_path, monkeypatch):
         until(app, lambda: window.capture_status.text().startswith("Saving Cancelled mean"))
         read_count = len(reads_started)
         until(app, lambda: len(reads_started) > read_count)
-        window.cancel_button.click()
+        assert window.save_button.text() == "Cancel save"
+        assert window.recording_bar.isVisible() and not window.recording_bar.paths
+        window.save_button.click()
         until(app, lambda: not window.capturing, timeout=1.5)
         assert not list(window.directory.glob("*Cancelled_mean*.csv"))
+        assert window.recording_bar.state.text() == "Stopped"
+        assert window.recording_bar.destination.text() == "No files saved"
+        assert not any(button.isVisible() for button in window.recording_bar.links.values())
+    finally:
+        close_window(app, window)
+
+
+@pytest.mark.parametrize("closing", [False, True])
+def test_continuous_slow_disk_drains_before_stop_or_close(tmp_path, monkeypatch, closing):
+    app = QApplication.instance() or QApplication([])
+    window = SpectrumWindow(tmp_path, "USB650")
+    window.show()
+    release = Event()
+    writer_threads = set()
+    reader_threads = set()
+    reads = []
+    export = recording.save_spectrum_pair
+
+    def slow_export(*args, **kwargs):
+        writer_threads.add(get_ident())
+        assert release.wait(10)
+        return export(*args, **kwargs)
+
+    monkeypatch.setattr(recording, "save_spectrum_pair", slow_export)
+    try:
+        until(app, lambda: window.plot.latest is not None)
+        window.live_button.click()
+        until(app, lambda: not window.is_live)
+        device = window.worker.device
+        original = device.read_counts
+
+        def read():
+            reader_threads.add(get_ident())
+            reads.append(len(reads) + 1)
+            return original()
+
+        monkeypatch.setattr(device, "read_counts", read)
+        window.count.setText("bad")
+        window.until_stopped.click()
+        assert not window.count.isEnabled() and window.repeat_button.isEnabled()
+        window.repeat_button.click()
+        until(app, lambda: "Waiting for disk" in window.capture_status.text())
+        assert len(reads) == recording.Recording.capacity and window.last_saved is None
+        bar = window.recording_bar
+        assert bar.isVisible() and bar.progress.isVisible()
+        assert bar.progress.minimum() == bar.progress.maximum() == 0
+        assert f"{len(reads)} acquired" in bar.counts.text() and "0 saved" in bar.counts.text()
+        assert not bar.paths
+        assert len(reader_threads | writer_threads | {get_ident()}) == 3
+        assert not window.timing.isEnabled() and not window.until_stopped.isEnabled()
+        if closing:
+            window.close()
+        else:
+            window.repeat_button.click()
+            assert not window.repeat_button.isEnabled()
+        QTest.qWait(50)
+        assert len(reads) == recording.Recording.capacity and window.capturing
+        release.set()
+        until(app, lambda: not window.capturing)
+        if closing:
+            until(app, lambda: not window.thread.isRunning())
+        else:
+            assert not window.is_live and window.repeat_button.text() == "Start series"
+            assert bar.state.text() == "Stopped" and not bar.progress.isVisible()
+            assert f"{len(reads)} spectra saved" in bar.counts.text()
+            assert bar.paths["raw"] == window.last_saved.raw
+            assert bar.paths["summary"].is_file()
+            window.reset_action.trigger()
+            assert not window.until_stopped.isChecked() and window.count.value() == 10
+        folder = window.last_saved.raw.parent
+        rows = summary_rows(folder)
+        assert [int(row["sequence"]) for row in rows] == reads
+        assert all(float(row["read_elapsed_s"]) > 0 for row in rows)
+        assert all(float(row["start_to_start_s"]) > 0 for row in rows[1:])
+        assert len(list(folder.glob("*_raw.csv"))) == len(reads)
+        assert len(list(folder.glob("*_corrected_identity.csv"))) == len(reads)
+        assert len(list((folder / "Details").glob("*.csv"))) == len(reads)
+    finally:
+        release.set()
+        close_window(app, window)
+
+
+@pytest.mark.parametrize("summary_failure", [False, True])
+def test_disk_failure_stops_series_and_reports_committed_pairs(tmp_path, monkeypatch, summary_failure):
+    app = QApplication.instance() or QApplication([])
+    window = SpectrumWindow(tmp_path, "USB650")
+    window.show()
+    target = "_append_summary" if summary_failure else "save_spectrum_pair"
+    real_write = getattr(recording, target)
+    calls = []
+
+    def fail_second(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError("Test disk full")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(recording, target, fail_second)
+    try:
+        until(app, lambda: window.plot.latest is not None)
+        window.repeat_button.click()
+        until(app, lambda: not window.capturing and bool(window.dialogs))
+        assert "Test disk full" in next(iter(window.dialogs)).text()
+        assert len(calls) == 2 and window.is_live
+        folder = window.last_saved.raw.parent
+        assert len(summary_rows(folder)) == 1
+        saved = 2 if summary_failure else 1
+        assert len(list(folder.glob("*_raw.csv"))) == saved
+        assert f"{saved} saved" in window.capture_status.text()
+        assert "Export error" in window.capture_status.text()
+        bar = window.recording_bar
+        assert bar.state.text() == "Recording error" and f"{saved} spectr" in bar.counts.text()
+        assert not bar.links["summary"].isVisible()
+        assert bar.paths["corrected"] == window.last_saved.corrected
+    finally:
+        close_window(app, window)
+
+
+def test_recording_bar_tracks_committed_files_and_survives_live_view(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    opened = []
+    monkeypatch.setattr(os, "startfile", opened.append, raising=False)
+    window = SpectrumWindow(tmp_path, "Maya2000Pro")
+    window.resize(900, 620)
+    window.show()
+    try:
+        until(app, lambda: window.plot.latest is not None)
+        bar = window.recording_bar
+        assert not bar.isVisible()
+        title = "A & B <test> " + "Long name " * 12
+        window.title.setText(title)
+        window.count.setValue(3)
+        window.timing.setCurrentIndex(1)
+        window.interval.setValue(0.35)
+        window.repeat_button.click()
+        assert bar.isVisible() and "Recording" in bar.state.text()
+        assert bar.title.full_text == title.strip()
+        assert not bar.dismiss.isVisible() and bar.progress.maximum() == 3
+        until(app, lambda: bar.progress.value() == 1)
+        assert "1 saved" in bar.counts.text()
+        assert not bar.paths
+        until(app, lambda: not window.capturing)
+        files = window.last_saved
+        folder = files.raw.parent
+        assert "Saved" in bar.state.text() and "3 spectra" in bar.counts.text()
+        assert bar.destination.toolTip() == str(folder)
+        assert not bar.progress.isVisible()
+        assert window.width() == 900 and bar.destination.width() > 250
+        window.title.setText("New measurement")
+        window.directory = tmp_path / "Changed"
+        window.statusBar().clearMessage()
+        assert bar.isVisible() and bar.title.full_text == title.strip()
+        for key in ("folder", "raw", "corrected", "summary"):
+            assert bar.links[key].isVisible()
+            bar.links[key].click()
+        assert opened == [folder, files.raw, files.corrected, folder / "Series_summary.csv"]
+        assert all(path.exists() for path in opened)
+
+        window.save_button.click()
+        assert not bar.paths and not bar.links["summary"].isVisible()
+        until(app, lambda: not window.capturing)
+        assert bar.title.full_text == "New measurement" and "1 spectrum" in bar.counts.text()
+        assert bar.paths["folder"] == window.directory
+        assert not bar.links["summary"].isVisible()
+        bar.links["corrected"].click()
+        assert opened[-1] == window.last_saved.corrected and opened[-1] != files.corrected
+        window.connect_button.click()
+        until(app, lambda: window.info is None)
+        assert bar.isVisible() and bar.paths["raw"].is_file()
+        bar.dismiss.click()
+        assert not bar.isVisible()
     finally:
         close_window(app, window)

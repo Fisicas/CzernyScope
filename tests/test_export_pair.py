@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from spectrometer_app import core
+from spectrometer_app import core, recording
 from spectrometer_app.core import DarkRecord, Frame, InstrumentInfo, interpolate_flagged_pixels, save_spectrum_pair
 
 
@@ -59,6 +59,36 @@ class SpectrumPairTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
+
+    def test_series_files_match_single_opus_exports_byte_for_byte(self):
+        frame = spectrum()
+        direct = save_spectrum_pair(frame, self.directory, "Reference", interpolate_pixels=True)
+        for _ in range(2):
+            run = recording.Recording(recording.Capture(self.directory, "Series", 2, interpolate_pixels=True))
+            try:
+                for i in range(2):
+                    start = run.schedule.start_monotonic + i * 0.25
+                    run.submit(replace(frame, started_monotonic=start, acquired_monotonic=start + 0.1))
+            finally:
+                files = list(run.finish())
+            self.assertFalse(run.error, run.error)
+            self.assertEqual(len(files), 2)
+            folder = files[0].raw.parent
+            with (folder / "Series_summary.csv").open(newline="", encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            for sequence, (pair, row) in enumerate(zip(files, rows, strict=True), 1):
+                self.assertEqual(pair.raw.read_bytes(), direct.raw.read_bytes())
+                self.assertEqual(pair.corrected.read_bytes(), direct.corrected.read_bytes())
+                self.assertEqual(folder / row["details_file"], pair.details)
+                self.assertEqual(folder / row["corrected_file"], pair.corrected)
+                self.assertEqual(folder / row["raw_file"], pair.raw)
+                self.assertEqual(row["sequence"], str(sequence))
+                self.assertEqual(row["run_id"], receipt(pair.details)[0]["run_id"])
+                self.assertEqual(row["dark_subtracted"], "True")
+                self.assertEqual(row["pixel_interpolation_requested"], "True")
+                self.assertEqual(row["raw_saturated_pixels"], "2")
+                self.assertLess(xy_data(pair.corrected)[:, 1].min(), 0)
+        self.assertEqual(len(list(self.directory.glob("*/Series_summary.csv"))), 2)
 
     def test_two_opus_style_files_preserve_exact_grid_and_signed_amplitudes(self):
         frame = spectrum()

@@ -182,7 +182,16 @@ class SpectrumPlot(FigureCanvasQTAgg):
         self.mpl_connect("button_press_event", self._press)
         self.mpl_connect("button_release_event", self._release)
         self.mpl_connect("scroll_event", self._zoom)
-        self.mpl_connect("resize_event", lambda _event: self._layout_marker_labels())
+        self.mpl_connect("resize_event", self._resize_plot)
+
+    def _resize_plot(self, event):
+        # Leave room for both axis labels when the recording toolbar wraps.
+        width, height = self.figure.get_size_inches()
+        self.figure.subplots_adjust(
+            left=min(0.35, max(0.102, 0.83 / max(width, 1))),
+            bottom=min(0.35, max(0.12, 0.6 / max(height, 1))),
+        )
+        self._layout_marker_labels()
 
     def clear(self):
         self.latest = None
@@ -248,7 +257,7 @@ class SpectrumPlot(FigureCanvasQTAgg):
         self.refresh_history()
 
     def refresh_history(self):
-        now = time.monotonic()
+        now = time.perf_counter()
         while self.frames and now - self.frames[0].acquired_monotonic > self.persistence_s:
             self.frames.popleft()
         history = [frame for frame in self.frames if frame is not self.latest]
