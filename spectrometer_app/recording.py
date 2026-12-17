@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,12 @@ class Capture:
     interval_s: float = 0.0
     interpolate_pixels: bool = False
     scans_to_average: int = 1
+    duration_s: float | None = None
+
+    def __post_init__(self):
+        if self.duration_s is not None:
+            if self.count is not None or not math.isfinite(self.duration_s) or self.duration_s <= 0:
+                raise ValueError("A duration requires positive finite seconds and no count limit.")
 
     @property
     def series(self):
@@ -34,6 +41,7 @@ class CaptureUpdate:
     phase: Literal["recording", "finishing", "saved", "stopped", "failed"] = "recording"
     acquired: int = 0
     saved: int = 0
+    deadline: float | None = None
 
     @property
     def active(self):
@@ -69,6 +77,7 @@ class Recording:
         self.saved = 0
         self.error = ""
         self.first_start = self.last_start = None
+        self.deadline = None
         # Only the serial writer reads or sets these fields.
         self._directory = capture.directory
         self._failed = False
@@ -80,6 +89,15 @@ class Recording:
     @property
     def full(self):
         return self.pending >= self.capacity
+
+    def expired(self, now: float) -> bool:
+        return self.deadline is not None and now >= self.deadline
+
+    def allow_start(self, started: float) -> bool:
+        """Anchor the time window to the first host read, excluding setup and preview."""
+        if self.deadline is None and self.capture.duration_s is not None:
+            self.deadline = started + self.capture.duration_s
+        return not self.expired(started)
 
     def submit(self, frame: Frame):
         if self.full or self.error:
@@ -131,6 +149,9 @@ class Recording:
                     "pixel_interpolation_requested": options.interpolate_pixels,
                     "raw_saturated_pixels": frame.saturated_pixels,
                     "raw_saturated_scans": frame.saturated_scans,
+                    "raw_peak_counts": frame.raw_peak_counts,
+                    "raw_peak_percent": frame.raw_peak_percent,
+                    "requested_duration_s": options.duration_s,
                 })
             return WriteResult(files)
         except Exception as exc:
@@ -155,7 +176,7 @@ class Recording:
         status = self.progress(completed=phase == "saved")
         if prefix:
             status = f"{prefix} · {status}"
-        return CaptureUpdate(status, phase, self.schedule.acquired, self.saved)
+        return CaptureUpdate(status, phase, self.schedule.acquired, self.saved, self.deadline)
 
     def progress(self, *, completed=False):
         n = self.schedule.acquired

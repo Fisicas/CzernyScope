@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
+import time
 from datetime import datetime
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QBoxLayout, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout,
 )
@@ -57,12 +59,19 @@ class RecordingBar(QFrame):
         self.state.setObjectName("recordingState")
         self.title = _ShortLabel()
         self.counts = QLabel()
+        self.remaining = QLabel()
+        self.remaining.hide()
+        self.clock = QTimer(self)
+        self.clock.setInterval(100)
+        self.clock.timeout.connect(self._refresh_time)
+        self.deadline = None
         self.dismiss = QPushButton("×")
         self.dismiss.setToolTip("Dismiss recording result")
         self.dismiss.setAccessibleName("Dismiss recording result")
         self.dismiss.clicked.connect(self.hide)
         top.addWidget(self.state)
         top.addWidget(self.title, 1)
+        top.addWidget(self.remaining)
         top.addWidget(self.counts)
         top.addWidget(self.dismiss)
         layout.addLayout(top)
@@ -116,7 +125,9 @@ class RecordingBar(QFrame):
         self.paths = {}
         self.title.display(capture.title)
         self.destination.display(str(capture.directory))
-        self.progress.setRange(0, capture.count or 0)
+        self.deadline = None
+        self.progress.setAccessibleName("Recording time" if capture.duration_s else "Spectra saved")
+        self.progress.setRange(0, 1000 if capture.duration_s else capture.count or 0)
         self.progress.setValue(0)
         self.progress.show()
         self.dismiss.hide()
@@ -129,11 +140,37 @@ class RecordingBar(QFrame):
             self.destination.display(str(files.raw.parent))
         self.files = files
 
+    def _refresh_time(self):
+        seconds = max(0.0, self.deadline - time.perf_counter())
+        self.progress.setValue(int(1000 * (1 - min(1, seconds / self.capture.duration_s))))
+        if seconds <= 0:
+            self.remaining.setText("Finishing…")
+            self.clock.stop()
+        elif seconds < 10:
+            self.remaining.setText(f"{math.ceil(seconds * 10) / 10:.1f} s left")
+        else:
+            minutes, secs = divmod(math.ceil(seconds), 60)
+            hours, mins = divmod(minutes, 60)
+            prefix = f"{hours}:" if hours else ""
+            self.remaining.setText(f"{prefix}{mins:02}:{secs:02} left")
+
+    def _stop_clock(self):
+        self.clock.stop()
+        self.remaining.hide()
+
     def show_stopping(self):
+        self._stop_clock()
         self._colors("#352c1e", "#f4c576")
         self.state.setText("Stopping")
 
     def report(self, update: CaptureUpdate):
+        if update.phase != "recording":
+            self._stop_clock()
+        elif update.deadline is not None and self.deadline is None:
+            self.deadline = update.deadline
+            self.remaining.show()
+            self.clock.start()
+            self._refresh_time()
         if update.active:
             if update.phase == "finishing":
                 self._colors("#352c1e", "#f4c576")

@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
+from spectrometer_app.recording import Capture, Recording
 from spectrometer_app.core import (
     MAX_SCANS_TO_AVERAGE,
     DarkRecord,
@@ -46,6 +47,23 @@ class SequenceDevice:
 
 
 class AveragingTests(unittest.TestCase):
+    def test_duration_boundary_and_invalid_limits(self):
+        for count, seconds in [(1, 2), (None, 0), (None, -1), (None, float("inf")), (None, float("nan"))]:
+            with self.assertRaises(ValueError):
+                Capture(Path("."), "Example", count, duration_s=seconds)
+        run = Recording(Capture(Path("."), "Example", None, duration_s=1))
+        try:
+            self.assertTrue(run.allow_start(7.0))
+            self.assertTrue(run.allow_start(7.999))
+            self.assertFalse(run.allow_start(8.0))
+            self.assertEqual(run.update().deadline, 8.0)
+            device = SequenceDevice()
+            with self.assertRaises(CancelledError):
+                acquire_frame(device, 20_000, allow_start=lambda _: run.allow_start(8.1))
+            self.assertEqual(device.read_count, 0)
+        finally:
+            list(run.finish())
+
     def test_default_is_one_unmodified_detector_read(self):
         device = SequenceDevice()
         frame = acquire_frame(device, 20_000)
@@ -64,6 +82,8 @@ class AveragingTests(unittest.TestCase):
         library = Mock()
         library.find.return_value = dark
         frame = acquire_frame(device, 20_000, library, subtract_dark=True, scans_to_average=3)
+        self.assertEqual(frame.raw_peak_counts, 100)
+        self.assertEqual(frame.raw_peak_percent, 100)
         expected = np.mean(SCAN_ROWS, axis=0)
         self.assertEqual(device.settings, [20_000])
         self.assertEqual(device.read_count, 3)
@@ -147,6 +167,8 @@ class AveragingTests(unittest.TestCase):
         self.assertTrue(metadata["read_started_utc"].endswith("Z"))
         self.assertTrue(metadata["read_finished_utc"].endswith("Z"))
         self.assertEqual(metadata["raw_saturated_scans"], "1")
+        self.assertEqual(float(metadata["raw_peak_counts"]), 100)
+        self.assertEqual(float(metadata["raw_peak_percent"]), 100)
         self.assertEqual(channels[0]["raw_saturated"], "1")
         self.assertEqual(channels[0]["raw_saturated_scan_count"], "1")
         read_back = [

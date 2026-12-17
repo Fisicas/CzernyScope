@@ -56,6 +56,8 @@ QLabel[role="section"] { font-weight: 600; font-size: 10.5pt; color: #e8ebee; }
 QLabel[role="quiet"] { color: #98a2ac; font-size: 9pt; }
 QLabel[role="live"] { color: #8fd1a5; font-weight: 600; }
 QLabel[role="warn"] { color: #e3b866; font-weight: 600; }
+QLabel[role="peak"] { color: #bcd9f6; font-weight: 600; }
+QLabel[role="clipped"] { color: #ff9096; font-weight: 600; }
 QLabel[role="saturated"] {
   color: #f0a1a8; background: #3c2023; border: 1px solid #8a4c55;
   border-radius: 6px; font-weight: 600; padding: 3px 8px;
@@ -430,12 +432,23 @@ class SpectrumWindow(QMainWindow):
         self.count = QuantityField("spectra", 2, 9999, DEFAULT_SERIES_COUNT, examples="10 spectra or 1e2", whole=True)
         self.count.setAccessibleName("Spectra in series")
         self.count.setToolTip("Each spectrum uses the current integration time and scans to average.")
-        self.until_stopped = QCheckBox("Until stopped")
+        self.duration = QuantityField("s", 0.1, 86_400, 60, examples="30 s, 5 min, or 1 h")
+        self.duration.setAccessibleName("Recording duration")
+        self.duration.setToolTip(
+            "Enter 0.1 s to 24 h (e.g. 30 s, 5 min, 1 h). A spectrum started before time runs out "
+            "will finish, including all scans in its average."
+        )
+        self.series_mode = QComboBox()
+        self.series_mode.setAccessibleName("Series length")
+        self.series_mode.addItem("Spectra", "count")
+        self.series_mode.addItem("Duration", "duration")
+        self.series_mode.addItem("Until stopped", "continuous")
         self.interval_s = 0.0
         self.count.validityChanged.connect(self._update_controls)
-        self.until_stopped.toggled.connect(self._update_controls)
+        self.duration.validityChanged.connect(self._update_controls)
+        self.series_mode.currentIndexChanged.connect(self._update_controls)
         layout.addWidget(label("Series length"))
-        layout.addLayout(row(self.count, self.until_stopped))
+        layout.addLayout(row(self.series_mode, self.count, self.duration))
         self.timing_notice = label("", "warn", wrap=True)
         self.timing_notice.hide()
         layout.addWidget(self.timing_notice)
@@ -485,17 +498,24 @@ class SpectrumWindow(QMainWindow):
         title_area.setSpacing(2)
         title_area.addWidget(label("Spectrum", "title"))
         self.subtitle = label("No instrument connected")
+        self.subtitle.setWordWrap(True)
         self.trace_color_swatch = QToolButton()
         self.trace_color_swatch.setObjectName("traceColorSwatch")
         self.trace_color_swatch.setAccessibleName("Choose spectrum trace color")
         self.trace_color_swatch.setIconSize(QSize(12, 12))
         self.trace_color_swatch.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         subtitle_row = row(self.trace_color_swatch, self.subtitle)
-        subtitle_row.addStretch()
+        subtitle_row.setStretch(1, 1)
         title_area.addLayout(subtitle_row)
         header.addLayout(title_area, 1)
         self.live_state = label("Disconnected")
         self.live_state.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.peak_status = label("", "peak")
+        self.peak_status.setToolTip(
+            "Highest raw count across all channels and scans in this spectrum, before averaging, "
+            "dark subtraction or pixel interpolation. Percentage of the detector saturation threshold."
+        )
+        self.peak_status.hide()
         self.saturation_status = label("", "saturated")
         self.saturation_status.setAccessibleName("Detector full-scale warning")
         self.saturation_status.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -503,6 +523,7 @@ class SpectrumWindow(QMainWindow):
         live_area = QVBoxLayout()
         live_area.setSpacing(4)
         live_area.addWidget(self.live_state, 0, Qt.AlignmentFlag.AlignRight)
+        live_area.addWidget(self.peak_status, 0, Qt.AlignmentFlag.AlignRight)
         live_area.addWidget(self.saturation_status, 0, Qt.AlignmentFlag.AlignRight)
         self.dark_progress_group = QWidget()
         self.dark_progress_group.hide()
@@ -802,6 +823,7 @@ class SpectrumWindow(QMainWindow):
         self.subtitle.setText("No instrument connected")
         self.live_state.setText("Disconnected")
         update_role(self.live_state, "quiet")
+        self.peak_status.hide()
         self.saturation_status.hide()
         self.dark_status.setText("Connect an instrument")
         self.dark_inventory = DarkInventory((), None, None, None)
@@ -899,6 +921,15 @@ class SpectrumWindow(QMainWindow):
 
     def _show_saturation(self, frame):
         saturated = frame.saturated_pixels
+        percent = frame.raw_peak_percent
+        # Rounding just below the ceiling must not imply a clipped scan.
+        fraction = "<100%" if not saturated and percent >= 99.95 else f"{percent:.1f}%"
+        self.peak_status.setText(
+            f"Raw peak  {format_number(frame.raw_peak_counts)} / {format_number(frame.info.max_counts)}"
+            f"  ·  {fraction}"
+        )
+        update_role(self.peak_status, "clipped" if saturated else "warn" if percent >= 90 else "peak")
+        self.peak_status.show()
         if not saturated:
             self.saturation_status.hide()
             return
@@ -1024,7 +1055,7 @@ class SpectrumWindow(QMainWindow):
 
     def _reset_series(self):
         if not self.capturing:
-            self.until_stopped.setChecked(False)
+            self.series_mode.setCurrentIndex(0)
             self.interval_s = 0.0
             self.timing_notice.hide()
             self.count.setValue(DEFAULT_SERIES_COUNT)
@@ -1040,12 +1071,17 @@ class SpectrumWindow(QMainWindow):
             if self.in_series:
                 self._cancel_capture()
             return
-        continuous = self.until_stopped.isChecked()
-        if not continuous and not self.count.commit():
+        mode = self.series_mode.currentData()
+        if mode == "count" and not self.count.commit():
             return
-        self._start_capture(None if continuous else self.count.value(), self.interval_s)
+        if mode == "duration" and not self.duration.commit():
+            return
+        self._start_capture(
+            self.count.value() if mode == "count" else None, self.interval_s,
+            duration_s=self.duration.value() if mode == "duration" else None,
+        )
 
-    def _start_capture(self, count, interval):
+    def _start_capture(self, count, interval, *, duration_s=None):
         if self.info is None or self.capturing or self.calibrating or self.connecting:
             return
         if not self.integration.commit() or not self.averages.commit():
@@ -1057,7 +1093,7 @@ class SpectrumWindow(QMainWindow):
         capture = Capture(
             self.directory, title, count, interval,
             interpolate_pixels=self.pixels.isChecked() and self.interpolate.isChecked(),
-            scans_to_average=self.averages.value(),
+            scans_to_average=self.averages.value(), duration_s=duration_s,
         )
         self.in_series = capture.series
         self.open_series.hide()
@@ -1278,8 +1314,13 @@ class SpectrumWindow(QMainWindow):
         editable = available and not busy
         acquisition_valid = self.integration.has_valid_input() and self.averages.has_valid_input()
         can_save = editable and acquisition_valid and bool(self.title.text().strip())
-        continuous = self.until_stopped.isChecked()
-        can_repeat = can_save and (continuous or self.count.has_valid_input())
+        mode = self.series_mode.currentData()
+        self.count.setVisible(mode == "count")
+        self.duration.setVisible(mode == "duration")
+        can_repeat = can_save and (
+            mode == "continuous" or (mode == "count" and self.count.has_valid_input())
+            or (mode == "duration" and self.duration.has_valid_input())
+        )
         scan_ready = not available and not self.connecting
         for control in (self.scan_button, self.scan_action, self.devices, *self.demo_actions):
             control.setEnabled(scan_ready)
@@ -1320,9 +1361,10 @@ class SpectrumWindow(QMainWindow):
             else "Cover the fiber before clicking. The sweep takes one scan at each supported integration "
                  "from 10 to 3,000 ms and takes several minutes on a spectrometer."
         )
-        for control in (self.title, self.location, self.folder_action, self.reset_action, self.until_stopped, self.timing_action):
+        for control in (self.title, self.location, self.folder_action, self.reset_action, self.series_mode, self.timing_action):
             control.setEnabled(not busy)
-        self.count.setEnabled(not busy and not continuous)
+        self.count.setEnabled(not busy and mode == "count")
+        self.duration.setEnabled(not busy and mode == "duration")
         if available:
             text = "Dark session" if self.calibrating else "Live" if self.is_live else "Paused"
             if self.capturing:

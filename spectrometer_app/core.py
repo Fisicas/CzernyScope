@@ -184,6 +184,16 @@ class Frame:
         return None if self.dark_record is None else self.dark_record.pixel_flags
 
     @property
+    def raw_peak_counts(self) -> float:
+        """Peak across every channel and every constituent, before corrections."""
+        scans = self.constituent_counts if self.constituent_counts is not None else self.raw_counts
+        return float(np.max(scans))
+
+    @property
+    def raw_peak_percent(self) -> float:
+        return 100 * self.raw_peak_counts / self.info.max_counts
+
+    @property
     def saturation_mask(self) -> NDArray[np.bool_]:
         if self.constituent_counts is not None:
             return np.any(self.constituent_counts >= self.info.max_counts, axis=0)
@@ -216,6 +226,7 @@ def acquire_frame(
     scans_to_average: int = 1,
     cancelled: Callable[[], bool] | None = None,
     keep_completed: bool = False,
+    allow_start: Callable[[float], bool] | None = None,
 ) -> Frame:
     if not isinstance(integration_us, (int, np.integer)) or not device.info.supports_integration(integration_us):
         raise ValueError(f"The instrument does not support an integration time of {integration_us} µs.")
@@ -239,6 +250,9 @@ def acquire_frame(
     # Python 3.12 on Windows can quantize monotonic() to 15.625 ms.
     # Use the same high-resolution counter for reads, scheduling and plot age.
     started_monotonic = time.perf_counter()
+    # Check after instrument setup, once per batch. Never truncate an average at a deadline.
+    if allow_start is not None and not allow_start(started_monotonic):
+        raise CancelledError
     constituents = None if scans_to_average == 1 else np.empty((scans_to_average, wavelengths_nm.size))
     for scan in range(scans_to_average):
         if scan and cancelled is not None and cancelled():
@@ -809,6 +823,8 @@ def _capture_metadata(
             "unsmoothed arithmetic mean of the device-returned scans before dark or pixel corrections"
             if frame.scans_to_average > 1 else "device-returned counts, unchanged by this application"
         ),
+        "raw_peak_counts": frame.raw_peak_counts,
+        "raw_peak_percent": frame.raw_peak_percent,
         "raw_saturated_pixels": frame.saturated_pixels,
         "raw_saturated_scans": frame.saturated_scans,
         "detector_max_counts": frame.info.max_counts,

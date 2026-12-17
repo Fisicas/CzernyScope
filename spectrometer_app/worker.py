@@ -364,7 +364,8 @@ class AcquisitionWorker(QObject):
         before = run.saved
         for files in run.collect():
             self.saved.emit(files)
-        if run.error:
+        now = time.perf_counter()
+        if run.error or run.expired(now):
             self._end_capture()
             if self.running:
                 self.timer.start(10)
@@ -379,7 +380,10 @@ class AcquisitionWorker(QObject):
 
         # Timed series can still preview between scheduled reads. Leave enough
         # time for a whole batch and collect outstanding writes during a wait.
-        until_due = run.schedule.next_due_monotonic - time.perf_counter()
+        next_event = run.schedule.next_due_monotonic
+        if run.deadline is not None:
+            next_event = min(next_event, run.deadline)
+        until_due = next_event - now
         nominal = self.integration_us * self.capture.scans_to_average / 1_000_000
         if 0 < until_due <= max(self.read_elapsed_s, nominal) + 0.02:
             wait_ms = max(1, math.ceil(until_due * 1000))
@@ -416,6 +420,14 @@ class AcquisitionWorker(QObject):
             self._cancel_dark()
             self.error.emit("Dark session", str(exc))
 
+    def _allow_timed_read(self, started):
+        run = self.recording
+        first = run.deadline is None
+        allowed = run.allow_start(started)
+        if first:
+            self.capture_changed.emit(run.update())
+        return allowed
+
     def _step_live(self):
         scans = self.capture.scans_to_average if self.capture is not None else self.scans_to_average
         try:
@@ -423,6 +435,7 @@ class AcquisitionWorker(QObject):
                 self.device, self.integration_us, self.library, subtract_dark=self.subtract_dark,
                 scans_to_average=scans, cancelled=self._read_cancelled,
                 keep_completed=self.capture is not None and self.capture.series,
+                allow_start=self._allow_timed_read if self.capture and self.capture.duration_s else None,
             )
         except CancelledError:
             return
@@ -440,7 +453,8 @@ class AcquisitionWorker(QObject):
             if self.dark_failure:
                 self.dark_failed.emit(self.dark_failure)
         final_read = (self.recording is not None and self.recording.schedule.due(frame.started_monotonic)
-                      and self.recording.schedule.acquired + 1 == self.capture.count)
+                      and (self.recording.schedule.acquired + 1 == self.capture.count
+                           or self.recording.expired(now)))
         if final_read or now - self.last_frame_emit >= 0.075:
             self.last_frame_emit = now
             self.frame_ready.emit(frame)
@@ -470,7 +484,7 @@ class AcquisitionWorker(QObject):
             )
             return
         run.submit(frame)
-        if run.schedule.done:
+        if run.schedule.done or run.expired(time.perf_counter()):
             self._end_capture()
         else:
             self.capture_changed.emit(run.update(prefix="Waiting for disk" if run.full else ""))

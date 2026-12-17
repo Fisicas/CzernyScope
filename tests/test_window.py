@@ -83,7 +83,7 @@ def test_demo_capture_dark_and_display(tmp_path):
         assert window.live_state.text() == "Simulation · Live"
         assert (window.count.value(), window.averages.value()) == (10, 1)
         assert window.interval_s == 0 and window.timing_notice.isHidden()
-        assert window.repeat_button.text() == "Start measurements" and not window.until_stopped.isChecked()
+        assert window.repeat_button.text() == "Start measurements" and window.series_mode.currentData() == "count"
         assert window.persistence.value() == window.plot.persistence_s == 1
         assert not window.auto_y_button.isChecked()
         window.auto_y_button.click()
@@ -299,6 +299,8 @@ def test_display_controls_follow_each_attached_simulator(tmp_path):
     window.show()
     try:
         until(app, lambda: window.plot.latest is not None and window.is_live)
+        assert window.peak_status.isVisible()
+        assert window.peak_status.width() >= window.peak_status.sizeHint().width()
         assert window.full_scale_button.defaultAction() is window.full_scale_action
         assert window.full_scale_action in window.plot.context_menu.actions()
         view = next(action.menu() for action in window.menuBar().actions() if action.text() == "&View")
@@ -429,6 +431,12 @@ def test_maya_starts_in_documented_display_range(tmp_path, monkeypatch):
         until(app, lambda: window.plot.latest is not None)
         assert window.plot.axes.get_xlim() == (wavelength[10], wavelength[2057])
         assert window.plot.axes.get_ylim()[1] < counts[0]
+        assert "3,900 / 65,535" in window.peak_status.text()  # Outside the displayed range.
+        counts[0] = 65534
+        until(app, lambda: "<100%" in window.peak_status.text())
+        assert window.peak_status.property("role") == "warn" and window.saturation_status.isHidden()
+        counts[0] = 3900
+        until(app, lambda: "3,900 /" in window.peak_status.text())
         assert window.dark_inventory.active is None
         np.testing.assert_array_equal(window.plot.latest.raw_counts, counts)
         window.integration.setText("80 nm")
@@ -481,6 +489,8 @@ def test_averaged_series_and_cancel(tmp_path, monkeypatch):
         assert "3-scan mean" in window.trace_status.text()
         assert window.plot.latest.raw_counts[5] < info.max_counts
         assert "1 of 3 scans" in window.saturation_status.toolTip()
+        assert "65,535 / 65,535" in window.peak_status.text()
+        assert "100.0%" in window.peak_status.text() and window.peak_status.property("role") == "clipped"
 
         window.title.setText("Default cadence")
         window.repeat_button.click()
@@ -564,7 +574,7 @@ def test_continuous_slow_disk_drains_before_stop_or_close(tmp_path, monkeypatch,
 
         monkeypatch.setattr(device, "read_counts", read)
         window.count.setText("bad")
-        window.until_stopped.click()
+        window.series_mode.setCurrentText("Until stopped")
         assert not window.count.isEnabled() and window.repeat_button.isEnabled()
         window.repeat_button.click()
         until(app, lambda: "Waiting for disk" in window.capture_status.text())
@@ -575,7 +585,7 @@ def test_continuous_slow_disk_drains_before_stop_or_close(tmp_path, monkeypatch,
         assert f"{len(reads)} acquired" in bar.counts.text() and "0 saved" in bar.counts.text()
         assert not bar.paths
         assert len(reader_threads | writer_threads | {get_ident()}) == 3
-        assert not window.timing_action.isEnabled() and not window.until_stopped.isEnabled()
+        assert not window.timing_action.isEnabled() and not window.series_mode.isEnabled()
         if closing:
             window.close()
         else:
@@ -594,7 +604,7 @@ def test_continuous_slow_disk_drains_before_stop_or_close(tmp_path, monkeypatch,
             assert bar.paths["raw"] == window.last_saved.raw
             assert bar.paths["summary"].is_file()
             window.reset_action.trigger()
-            assert not window.until_stopped.isChecked() and window.count.value() == 10
+            assert window.series_mode.currentData() == "count" and window.count.value() == 10
         folder = window.last_saved.raw.parent
         rows = summary_rows(folder)
         assert [int(row["sequence"]) for row in rows] == reads
@@ -717,6 +727,7 @@ def test_start_measurements_defaults_to_consecutive_saves(tmp_path):
         until(app, lambda: not window.capturing)
         rows = summary_rows(window.last_saved.raw.parent)
         assert len(rows) == 10
+        assert all(r["requested_duration_s"] == "" for r in rows)
         assert all(float(r["minimum_interval_s"]) == 0 and r["integration_time_us"] == "20000" for r in rows)
         set_timing(window, "1 s")
         assert window.interval_s == 1 and window.timing_notice.isVisible()
@@ -729,4 +740,98 @@ def test_start_measurements_defaults_to_consecutive_saves(tmp_path):
         window.reset_action.trigger()
         assert window.interval_s == 0 and window.timing_notice.isHidden()
     finally:
+        close_window(app, window)
+
+
+def test_duration_mode_and_interval_from_pause(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    window = SpectrumWindow(tmp_path, "USB650")
+    window.show()
+    try:
+        until(app, lambda: window.plot.latest is not None)
+        assert "/ 4,095" in window.peak_status.text()
+        window.live_button.click()
+        until(app, lambda: not window.is_live)
+        window.count.setText("bad")
+        window.series_mode.setCurrentText("Duration")
+        assert window.duration.isVisible() and window.count.isHidden()
+        for invalid in ("0", "-1 s", "25 h", "5 nm"):
+            window.duration.setText(invalid)
+            assert not window.repeat_button.isEnabled()
+        enter_with_return(window.duration, "2 min")
+        assert window.duration.value() == 120
+        window.duration.setText("750 ms")
+        window.averages.setValue(2)
+        window.repeat_button.click()
+        bar = window.recording_bar
+        until(app, lambda: bar.remaining.isVisible() and bar.progress.value() > 0)
+        assert "left" in bar.remaining.text() and bar.progress.maximum() == 1000
+        assert not window.duration.isEnabled() and not window.series_mode.isEnabled()
+        until(app, lambda: not window.capturing)
+        assert not window.is_live and bar.state.text().endswith("Saved")
+        assert not bar.clock.isActive() and bar.remaining.isHidden()
+        rows = summary_rows(window.last_saved.raw.parent)
+        assert len(rows) >= 2 and float(rows[0]["elapsed_s"]) == 0
+        for row in rows:
+            assert row["requested_count"] == "" and float(row["requested_duration_s"]) == 0.75
+            assert float(row["elapsed_s"]) < 0.75 and row["scans_to_average"] == "2"
+            assert float(row["minimum_interval_s"]) == 0
+            assert float(row["raw_peak_percent"]) == pytest.approx(100 * float(row["raw_peak_counts"]) / 4095)
+
+        set_timing(window, "10 s")
+        window.duration.setText("0.3 s")
+        window.repeat_button.click()
+        until(app, lambda: not window.capturing, timeout=4)
+        assert len(summary_rows(window.last_saved.raw.parent)) == 1
+        window.duration.setText("1 h")
+        window.repeat_button.click()
+        until(app, lambda: bar.clock.isActive() and bar.files is not None)
+        window.repeat_button.click()
+        until(app, lambda: not window.capturing)
+        assert not bar.clock.isActive() and bar.state.text() == "Stopped"
+        window.reset_action.trigger()
+        assert window.count.isVisible() and window.duration.isHidden() and window.interval_s == 0
+    finally:
+        close_window(app, window)
+
+
+@pytest.mark.parametrize("fill_queue", [False, True])
+def test_duration_in_flight_batch_and_slow_writer(tmp_path, monkeypatch, fill_queue):
+    app = QApplication.instance() or QApplication([])
+    window = SpectrumWindow(tmp_path, "Maya2000Pro")
+    window.show()
+    release = Event()
+    original = recording.save_spectrum_pair
+
+    def slow_export(*args, **kwargs):
+        assert release.wait(10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(recording, "save_spectrum_pair", slow_export)
+    try:
+        until(app, lambda: window.plot.latest is not None)
+        window.series_mode.setCurrentText("Duration")
+        if fill_queue:
+            window.duration.setValue(1.5)
+        else:
+            window.duration.setValue(0.1)
+            window.averages.setValue(6)  # Simulated 40 ms per read, spans the deadline.
+        window.repeat_button.click()
+        bar = window.recording_bar
+        if fill_queue:
+            until(app, lambda: "Waiting for disk" in window.capture_status.text())
+        until(app, lambda: bar.state.text() == "Finishing writes")
+        assert window.capturing and not bar.clock.isActive()
+        release.set()
+        until(app, lambda: not window.capturing)
+        rows = summary_rows(window.last_saved.raw.parent)
+        if fill_queue:
+            assert len(rows) == recording.Recording.capacity
+        else:
+            assert len(rows) == 1 and float(rows[0]["read_elapsed_s"]) >= 0.1
+            assert rows[0]["scans_to_average"] == "6"
+        assert bar.paths["summary"].is_file()
+        assert window.is_live
+    finally:
+        release.set()
         close_window(app, window)
