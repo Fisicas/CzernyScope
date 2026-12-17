@@ -112,9 +112,6 @@ def _optics_background():
     painter.setPen(_pen('#2a3a48', 1.2))
     painter.drawPoints(QPolygonF([QPointF(x, y) for x in range(389, 696, 16)
                                  for y in range(45, 336, 16)]))
-    _label(painter, (390, 44, 298, 22), 'Crossed Czerny–Turner optics', 16, heading=True)
-    _label(painter, (390, 68, 298, 17), 'Illustrative first-order ray paths', 12)
-
     for wavelength, paths in {None: _INCIDENT, **_DISPERSED}.items():
         chief, *marginal = paths
         faint = QColor(_RAY_COLORS[wavelength])
@@ -143,13 +140,9 @@ def _optics_background():
     for edge in _SLIT_EDGES:
         _stroke(painter, edge, '#c9d9e8', 2.2)
 
-    _label(painter, (406, 242, 78, 17), 'Detector', 11, center=True)
-    _label(painter, (615, 226, 46, 17), 'Slit', 11, center=True)
-    _label(painter, (476, 310, 130, 17), 'Reflection grating', 11, center=True)
     _stroke(painter, ((390, 337), (685, 337)), '#2b3b48', 1)
     for x, wavelength in zip((410, 504, 598), _DISPERSED):
         _stroke(painter, ((x, 355), (x + 12, 355)), _RAY_COLORS[wavelength], 2)
-        _label(painter, (x + 19, 347, 56, 16), f'{wavelength} nm', 11)
 
     painter.end()
     return picture
@@ -181,6 +174,15 @@ def paint_optics(painter: QPainter, progress: float):
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.drawPicture(QPointF(0, 0), _optics_background())
+    # Lay out labels with the screen's current font metrics, outside the cached picture.
+    _label(painter, (390, 44, 298, 22), 'Crossed Czerny–Turner optics', 16, heading=True)
+    _label(painter, (390, 68, 298, 17), 'Illustrative first-order ray paths', 12)
+
+    _label(painter, (406, 242, 78, 17), 'Detector', 11, center=True)
+    _label(painter, (615, 226, 46, 17), 'Slit', 11, center=True)
+    _label(painter, (476, 310, 130, 17), 'Reflection grating', 11, center=True)
+    for x, wavelength in zip((410, 504, 598), _DISPERSED):
+        _label(painter, (x + 19, 347, 56, 16), f'{wavelength} nm', 11)
     for wavelength, point in pulse_positions(progress):
         if wavelength is None:
             points, travelled = _INCIDENT[0], progress

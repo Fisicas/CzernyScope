@@ -141,6 +141,7 @@ def _smoke(executable: Path, output: Path, version: str, env: dict) -> dict:
     expected = {
         "name": APP_NAME, "version": version, "title": APP_NAME, "visible": True,
         "icon": True, "pixels": 2048, "synthetic": True, "bundled_hardware": True,
+        "splash_stages_painted": [1, 2, 3, 4], "one_click_spectra": 10, "consecutive_pairs": True,
     }
     if results != expected:
         raise ValueError(f"Frozen demo or bundled USB runtime did not pass verification. See {report}.")

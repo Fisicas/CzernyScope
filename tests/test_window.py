@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QColorDialog, QDialogButtonBox
 from spectrometer_app import hardware, recording
 from spectrometer_app.core import InstrumentInfo
 from spectrometer_app.dialogs import DarkLibrariesDialog, DarkSessionDialog, WavelengthRangeDialog
+from spectrometer_app.fields import QuantityField
 from spectrometer_app.window import SpectrumWindow
 
 
@@ -57,6 +58,21 @@ def enter_with_return(field, text):
     QTest.keyClick(editor, Qt.Key.Key_Return)
 
 
+def set_timing(window, text, *, cancel=False):
+    def edit():
+        dialog = QApplication.activeModalWidget()
+        field = dialog.findChild(QuantityField)
+        buttons = dialog.findChild(QDialogButtonBox)
+        field.setText(text)
+        action = QDialogButtonBox.StandardButton.Cancel if cancel else QDialogButtonBox.StandardButton.Ok
+        buttons.button(action).click()
+        if dialog.isVisible():
+            dialog.reject()
+
+    QTimer.singleShot(0, edit)
+    window.timing_action.trigger()
+
+
 def test_demo_capture_dark_and_display(tmp_path):
     app = QApplication.instance() or QApplication([])
     window = SpectrumWindow(tmp_path, "Maya2000Pro")
@@ -66,8 +82,8 @@ def test_demo_capture_dark_and_display(tmp_path):
         assert window.windowTitle() == "CzernyScope"
         assert window.live_state.text() == "Simulation · Live"
         assert (window.count.value(), window.averages.value()) == (10, 1)
-        assert window.timing.currentText() == "As fast as possible" and window.interval.isHidden()
-        assert window.repeat_button.text() == "Start series" and not window.until_stopped.isChecked()
+        assert window.interval_s == 0 and window.timing_notice.isHidden()
+        assert window.repeat_button.text() == "Start measurements" and not window.until_stopped.isChecked()
         assert window.persistence.value() == window.plot.persistence_s == 1
         assert not window.auto_y_button.isChecked()
         window.auto_y_button.click()
@@ -113,12 +129,12 @@ def test_demo_capture_dark_and_display(tmp_path):
         window.count.setText("2.5 spectra")
         assert not window.repeat_button.isEnabled()
         window.count.setText("3 spectra")
-        window.timing.setCurrentIndex(1)
-        window.interval.setText("2.225e2 ms")
+        set_timing(window, "2.225e2 ms")
+        assert window.timing_notice.isVisible()
         window.repeat_button.click()
-        assert window.capturing and window.repeat_button.text() == "Stop series"
+        assert window.capturing and window.repeat_button.text() == "Stop measurements"
         assert not window.save_button.isEnabled() and not window.live_button.isEnabled()
-        assert window.interval.text() == "0.22 s"
+        assert window.interval_s == pytest.approx(0.2225)
         assert window.is_live
         until(app, lambda: not window.capturing and window.capture_status.text().startswith("Saved 3"))
         folder = window.last_saved.raw.parent
@@ -493,8 +509,7 @@ def test_averaged_series_and_cancel(tmp_path, monkeypatch):
 
         window.title.setText("Readout limited")
         window.count.setValue(3)
-        window.timing.setCurrentIndex(1)
-        window.interval.setValue(0.1)
+        set_timing(window, "0.1 s")
         window.repeat_button.click()
         until(app, lambda: window.capture_status.text().startswith("Saved 3"))
         assert window.last_saved.raw.parent != folder
@@ -560,7 +575,7 @@ def test_continuous_slow_disk_drains_before_stop_or_close(tmp_path, monkeypatch,
         assert f"{len(reads)} acquired" in bar.counts.text() and "0 saved" in bar.counts.text()
         assert not bar.paths
         assert len(reader_threads | writer_threads | {get_ident()}) == 3
-        assert not window.timing.isEnabled() and not window.until_stopped.isEnabled()
+        assert not window.timing_action.isEnabled() and not window.until_stopped.isEnabled()
         if closing:
             window.close()
         else:
@@ -573,7 +588,7 @@ def test_continuous_slow_disk_drains_before_stop_or_close(tmp_path, monkeypatch,
         if closing:
             until(app, lambda: not window.thread.isRunning())
         else:
-            assert not window.is_live and window.repeat_button.text() == "Start series"
+            assert not window.is_live and window.repeat_button.text() == "Start measurements"
             assert bar.state.text() == "Stopped" and not bar.progress.isVisible()
             assert f"{len(reads)} spectra saved" in bar.counts.text()
             assert bar.paths["raw"] == window.last_saved.raw
@@ -643,8 +658,7 @@ def test_recording_bar_tracks_committed_files_and_survives_live_view(tmp_path, m
         title = "A & B <test> " + "Long name " * 12
         window.title.setText(title)
         window.count.setValue(3)
-        window.timing.setCurrentIndex(1)
-        window.interval.setValue(0.35)
+        set_timing(window, "350 ms")
         window.repeat_button.click()
         assert bar.isVisible() and "Recording" in bar.state.text()
         assert bar.title.full_text == title.strip()
@@ -682,5 +696,37 @@ def test_recording_bar_tracks_committed_files_and_survives_live_view(tmp_path, m
         assert bar.isVisible() and bar.paths["raw"].is_file()
         bar.dismiss.click()
         assert not bar.isVisible()
+    finally:
+        close_window(app, window)
+
+
+def test_start_measurements_defaults_to_consecutive_saves(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    window = SpectrumWindow(tmp_path, "USB650")
+    window.show()
+    try:
+        until(app, lambda: window.plot.latest is not None)
+        edit = next(action.menu() for action in window.menuBar().actions() if action.text() == "&Edit")
+        assert window.timing_action in edit.actions()
+        assert window.interval_s == 0 and window.timing_notice.isHidden()
+        file_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "&File")
+        assert not any("arm" in action.text().lower() for action in file_menu.actions())
+        window.integration.setValue(20)
+        window.repeat_button.click()
+        assert window.capturing and not window.timing_action.isEnabled()
+        until(app, lambda: not window.capturing)
+        rows = summary_rows(window.last_saved.raw.parent)
+        assert len(rows) == 10
+        assert all(float(r["minimum_interval_s"]) == 0 and r["integration_time_us"] == "20000" for r in rows)
+        set_timing(window, "1 s")
+        assert window.interval_s == 1 and window.timing_notice.isVisible()
+        set_timing(window, "0.01 s")
+        set_timing(window, "3 s", cancel=True)
+        assert window.interval_s == 1
+        set_timing(window, "0 s")
+        assert window.interval_s == 0 and window.timing_notice.isHidden()
+        set_timing(window, "2 s")
+        window.reset_action.trigger()
+        assert window.interval_s == 0 and window.timing_notice.isHidden()
     finally:
         close_window(app, window)

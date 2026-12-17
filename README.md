@@ -65,6 +65,10 @@ To preview the app with generated spectra, run from the project folder:
 
 The **Instrument** menu also opens a simulation. Demo spectra and dark libraries carry a demo backend ID and a synthetic serial number.
 
+The startup splash shows progress as the plot loads, the workspace opens, acquisition starts and the first window is drawn. USB discovery can continue after the window opens.
+
+![CzernyScope startup with the crossed optical paths and progress checklist](assets/czernyscope-startup-v050.png)
+
 ## Enter measurements
 
 Enter a plain number, scientific notation, or a number with an explicit unit. Integration defaults to milliseconds, so `80`, `0.08 s`, and `8e4 µs` pick the same exposure. Minimum intervals and persistence default to seconds. For wavelength edges, `500`, `0.5 µm`, and `5,000 Å` all mean 500 nm. Temperature defaults to °C and also accepts °F and K. Use a decimal point and optional US thousands separators. Series counts, scan counts, and persistence in seconds take whole numbers.
@@ -73,11 +77,9 @@ Most readouts show up to two decimal places. Hover over a numeric field for the 
 
 ## Display and save
 
-![CzernyScope live Maya2000 Pro simulation with an electric-cyan, dark-subtracted spectrum](assets/czernyscope-demo-cyan-v01.png)
+![CzernyScope after one click saved ten simulated spectra, with direct links to the folder and CSV files](assets/czernyscope-measurements-v050.png)
 
-![CzernyScope Maya2000 Pro simulation with Full scale active and the trace colored by wavelength](assets/czernyscope-demo-wavelength-trace.png)
-
-The simulated spectrum above uses **Full scale** with **Color trace by wavelength** enabled. The line is neutral outside the visible band.
+The simulated spectrum above uses **Full scale** with **Color trace by wavelength** enabled. The line is neutral outside the visible band. The simulator accelerates long integrations, so its displayed rate does not represent hardware timing.
 
 [Wavelength markers](assets/czernyscope-demo-cyan-markers-v01.png) · [Full-scale warning](assets/czernyscope-demo-cyan-saturation-v01.png)
 
@@ -93,10 +95,10 @@ The simulated spectrum above uses **Full scale** with **Color trace by wavelengt
 
 ### Recording spectra
 
-Enter a title and choose an output folder in **Save spectra**. **Save next** writes one fresh spectrum directly to that folder. **Start series** (Ctrl+Shift+S) begins immediately, even from a paused display. The same button changes to **Stop series**.
+Enter a title and choose an output folder in **Save spectra**. **Save next** writes one fresh spectrum directly to that folder. **Start measurements** (Ctrl+Shift+S) begins immediately, even from a paused display. The same button changes to **Stop measurements**.
 
-- The default is **10 spectra** at **As fast as possible**. Select **Until stopped** for continuous recording. With one scan per spectrum, every completed acquisition is saved. With averaging enabled, each complete batch produces one spectrum.
-- The default adds no intentional interval between spectra. Integration, detector readout, averaging, processing and disk throughput still affect the measured spacing. Choose **Minimum interval** for timed sampling. The first read starts immediately. Later starts are spaced from the preceding saved read's actual start, without catch-up bursts. Extra previews between scheduled reads are display only.
+- One click saves **10 consecutive spectra** by default at the selected integration time, with **0 s** of added delay. Select **Until stopped** for continuous recording. With one scan per spectrum, every completed acquisition is saved. With averaging enabled, each complete batch produces one spectrum.
+- The default adds no intentional interval between spectra. Integration, detector readout, averaging, processing and disk throughput still affect the measured spacing. For timed sampling, use **Edit → Measurement timing…** to set a minimum start-to-start interval of at least 0.1 s. A reminder appears while timed sampling is active. Set it back to 0 s to resume consecutive saves. Each launch starts at 0 s. The first read starts immediately. Later starts are spaced from the preceding saved read's actual start, without catch-up bursts. Extra previews between scheduled reads are display only.
 - A background writer saves spectra in order. The status shows acquired, saved and pending counts. The rate and mean spacing use host read starts. When eight spectra are pending, acquisition waits for space. A write failure stops the run and reports what was saved.
 - Stopping or closing finishes the current detector read and saves completed spectra. Incomplete averages are discarded. After a series, live view returns to its previous state.
 

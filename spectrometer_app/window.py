@@ -12,7 +12,7 @@ from PySide6.QtGui import (
     QAction, QActionGroup, QColor, QFontDatabase, QIcon, QKeySequence, QPainter, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QBoxLayout, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame,
+    QAbstractSpinBox, QApplication, QBoxLayout, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
     QSizePolicy, QStyle, QStyleOptionButton, QToolButton, QVBoxLayout, QWidget,
 )
@@ -30,7 +30,6 @@ from .worker import AcquisitionWorker, DarkInventory
 
 
 DEFAULT_SERIES_COUNT = 10
-OPTIONAL_INTERVAL_S = 0.5
 TRACE_COLOR_SETTING = "display/trace_color"
 
 
@@ -81,6 +80,10 @@ QAbstractSpinBox[invalid="true"] { border-color: #f0a1a8; }
 QPushButton[role="primary"] {
   background: #8fd1a5; border-color: #8fd1a5; color: #14251b; font-weight: 600;
 }
+QPushButton[role="stop"]:enabled {
+  background: #ff9096; border-color: #ff9096; color: #251418; font-weight: 600;
+}
+QPushButton[role="stop"]:hover { background: #ffa7ac; }
 QPushButton[role="primary"]:hover { background: #abe0bb; border-color: #abe0bb; }
 QPushButton[role="primary"]:disabled { background: #1d3326; border-color: #3a5344; color: #9eb6a7; }
 QCheckBox { spacing: 7px; }
@@ -428,24 +431,14 @@ class SpectrumWindow(QMainWindow):
         self.count.setAccessibleName("Spectra in series")
         self.count.setToolTip("Each spectrum uses the current integration time and scans to average.")
         self.until_stopped = QCheckBox("Until stopped")
-        self.timing = QComboBox()
-        self.timing.setAccessibleName("Series timing")
-        self.timing.addItems(["As fast as possible", "Minimum interval"])
-        self.timing.setToolTip("Save every completed spectrum or set a minimum time between read starts.")
-        self.interval = QuantityField(
-            "s", 0.1, 86_400, OPTIONAL_INTERVAL_S, examples="0.5 s, 500 ms, or 0.5 min"
-        )
-        self.interval.setAccessibleName("Minimum start-to-start interval")
-        self.interval.setToolTip("Minimum time between the first scans of successive saved spectra.")
+        self.interval_s = 0.0
         self.count.validityChanged.connect(self._update_controls)
-        self.interval.validityChanged.connect(self._update_controls)
         self.until_stopped.toggled.connect(self._update_controls)
-        self.timing.currentIndexChanged.connect(self._update_controls)
         layout.addWidget(label("Series length"))
         layout.addLayout(row(self.count, self.until_stopped))
-        layout.addWidget(label("Series timing"))
-        layout.addWidget(self.timing)
-        layout.addWidget(self.interval)
+        self.timing_notice = label("", "warn", wrap=True)
+        self.timing_notice.hide()
+        layout.addWidget(self.timing_notice)
         self.capture_status = label("", wrap=True)
         self.capture_status.hide()
         layout.addWidget(self.capture_status)
@@ -533,8 +526,9 @@ class SpectrumWindow(QMainWindow):
         self.save_button.setIcon(action_icon("save"))
         self.save_button.setToolTip("Save raw and corrected CSV files from the next exposure.")
         self.save_button.clicked.connect(self._save_next)
-        self.repeat_button = QPushButton("Start series")
-        self.repeat_button.setIcon(action_icon("repeat"))
+        self.repeat_button = QPushButton("Start measurements")
+        self.repeat_button.setProperty("role", "primary")
+        self.repeat_button.setIcon(action_icon("repeat", "#14251b"))
         self.repeat_button.clicked.connect(self._toggle_series)
         self.auto_y_button = QPushButton("Auto Y")
         self.auto_y_button.setCheckable(True)
@@ -614,7 +608,7 @@ class SpectrumWindow(QMainWindow):
     def _build_menus(self):
         file = self.menuBar().addMenu("&File")
         self.save_action = self._add_action(file, "Save next spectrum", self._save_next, "Ctrl+S")
-        self.repeat_action = self._add_action(file, "Start series", self._toggle_series, "Ctrl+Shift+S")
+        self.repeat_action = self._add_action(file, "Start measurements", self._toggle_series, "Ctrl+Shift+S")
         self.repeat_action.setAutoRepeat(False)
         file.addSeparator()
         self.folder_action = self._add_action(file, "Choose output folder…", self._choose_directory)
@@ -623,7 +617,8 @@ class SpectrumWindow(QMainWindow):
         self._add_action(file, "Exit", self.close, "Ctrl+Q")
         edit = self.menuBar().addMenu("&Edit")
         self._add_action(edit, "Edit measurement title", self._focus_title, "Ctrl+L")
-        self.reset_action = self._add_action(edit, "Reset series to 10 spectra as fast as possible", self._reset_series)
+        self.timing_action = self._add_action(edit, "Measurement timing…", self._edit_timing)
+        self.reset_action = self._add_action(edit, "Reset to 10 consecutive spectra", self._reset_series)
         view = self.menuBar().addMenu("&View")
         view.setToolTipsVisible(True)
         self.live_action = self._add_action(view, "Pause or resume live view", self._toggle_live, "Space")
@@ -990,12 +985,49 @@ class SpectrumWindow(QMainWindow):
         except (OSError, AttributeError) as exc:
             self._error("Open recording", str(exc))
 
+    def _edit_timing(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Measurement timing")
+        dialog.setMinimumWidth(390)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label("Minimum time between measurement starts", "section"))
+        interval = QuantityField("s", 0, 86_400, self.interval_s, examples="0 s, 500 ms, or 1 min")
+        interval.setAccessibleName("Minimum start-to-start interval")
+        layout.addWidget(interval)
+        layout.addWidget(label(
+            "Use 0 s to save every spectrum. For timed sampling, enter at least 0.1 s. "
+            "Acquisition and saving can take longer than the requested interval.", wrap=True,
+        ))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        reset = buttons.addButton("Use 0 s", QDialogButtonBox.ButtonRole.ResetRole)
+        reset.clicked.connect(lambda: interval.setValue(0))
+        layout.addWidget(buttons)
+
+        def validate():
+            valid = interval.has_valid_input()
+            if valid:
+                value = interval.read_value()
+                valid = value == 0 or value >= 0.1
+            buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(valid)
+
+        interval.lineEdit().textChanged.connect(validate)
+        validate()
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        interval.selectAll()
+        if (dialog.exec() == QDialog.DialogCode.Accepted and interval.commit()
+                and (interval.value() == 0 or interval.value() >= 0.1)):
+            self.interval_s = interval.value()
+            self.timing_notice.setText(f"Timed starts ≥ {self.interval_s} s · Edit → Measurement timing")
+            self.timing_notice.setVisible(self.interval_s > 0)
+        dialog.deleteLater()
+
     def _reset_series(self):
         if not self.capturing:
             self.until_stopped.setChecked(False)
-            self.timing.setCurrentIndex(0)
+            self.interval_s = 0.0
+            self.timing_notice.hide()
             self.count.setValue(DEFAULT_SERIES_COUNT)
-            self.interval.setValue(OPTIONAL_INTERVAL_S)
 
     def _save_next(self):
         if self.capturing and not self.in_series:
@@ -1009,12 +1041,9 @@ class SpectrumWindow(QMainWindow):
                 self._cancel_capture()
             return
         continuous = self.until_stopped.isChecked()
-        timed = self.timing.currentIndex() == 1
         if not continuous and not self.count.commit():
             return
-        if timed and not self.interval.commit():
-            return
-        self._start_capture(None if continuous else self.count.value(), self.interval.value() if timed else 0)
+        self._start_capture(None if continuous else self.count.value(), self.interval_s)
 
     def _start_capture(self, count, interval):
         if self.info is None or self.capturing or self.calibrating or self.connecting:
@@ -1249,10 +1278,8 @@ class SpectrumWindow(QMainWindow):
         editable = available and not busy
         acquisition_valid = self.integration.has_valid_input() and self.averages.has_valid_input()
         can_save = editable and acquisition_valid and bool(self.title.text().strip())
-        timed = self.timing.currentIndex() == 1
         continuous = self.until_stopped.isChecked()
-        can_repeat = (can_save and (continuous or self.count.has_valid_input())
-                      and (not timed or self.interval.has_valid_input()))
+        can_repeat = can_save and (continuous or self.count.has_valid_input())
         scan_ready = not available and not self.connecting
         for control in (self.scan_button, self.scan_action, self.devices, *self.demo_actions):
             control.setEnabled(scan_ready)
@@ -1270,12 +1297,13 @@ class SpectrumWindow(QMainWindow):
         self.save_button.setEnabled(can_save or (single and not self.stopping))
         self.save_button.setText("Cancel save" if single else "Save next")
         self.save_button.setToolTip("Cancel the pending spectrum." if single else "Save the next spectrum pair.")
+        update_role(self.repeat_button, "stop" if self.in_series else "primary")
         for control in (self.repeat_button, self.repeat_action):
             control.setEnabled(can_repeat or (self.in_series and not self.stopping))
-            control.setText("Stop series" if self.in_series else "Start series")
+            control.setText("Stop measurements" if self.in_series else "Start measurements")
         self.repeat_button.setToolTip(
             "Stop acquiring and finish pending writes." if self.in_series
-            else "Record a new series using the length and timing in Save spectra."
+            else "Start acquiring and saving immediately. Set optional timing under Edit → Measurement timing."
         )
         self.integration.setEnabled(available and not busy)
         self.averages.setEnabled(available and not busy)
@@ -1292,11 +1320,9 @@ class SpectrumWindow(QMainWindow):
             else "Cover the fiber before clicking. The sweep takes one scan at each supported integration "
                  "from 10 to 3,000 ms and takes several minutes on a spectrometer."
         )
-        for control in (self.title, self.location, self.folder_action, self.reset_action, self.until_stopped, self.timing):
+        for control in (self.title, self.location, self.folder_action, self.reset_action, self.until_stopped, self.timing_action):
             control.setEnabled(not busy)
         self.count.setEnabled(not busy and not continuous)
-        self.interval.setVisible(timed)
-        self.interval.setEnabled(not busy and timed)
         if available:
             text = "Dark session" if self.calibrating else "Live" if self.is_live else "Paused"
             if self.capturing:

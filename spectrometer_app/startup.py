@@ -4,7 +4,7 @@ from time import monotonic
 from traceback import format_exc
 
 from PySide6.QtCore import QEvent, QObject, QRectF, QSize, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QMessageBox, QWidget
 
 from . import APP_NAME
@@ -142,7 +142,12 @@ class StartupSplash(QWidget):
             painter.drawRoundedRect(QRectF(36, 34, 62, 62), 14, 14)
 
             painter.setPen(TEXT)
-            painter.setFont(_font(49, QFont.Weight.Bold))
+            title = _font(49, QFont.Weight.Bold)
+            # Different Windows font fallbacks have different advance widths.
+            width = QFontMetricsF(title, self).horizontalAdvance(APP_NAME)
+            if width > 316:
+                title.setPixelSize(int(49 * 316 / width))
+            painter.setFont(title)
             painter.drawText(QRectF(33, 102, 328, 64), Qt.AlignmentFlag.AlignVCenter, APP_NAME)
             painter.setFont(_font(18))
             painter.setPen(CYAN)

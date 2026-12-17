@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 from pathlib import Path
@@ -19,11 +20,21 @@ def _smoke(report: Path) -> int:
 
     from spectrometer_app import APP_NAME, __version__, window
     from spectrometer_app.hardware import _usb_backend
-    from spectrometer_app.startup import StartupSplash
+    from spectrometer_app import startup
+
+    milestones = []
+
+    class SmokeSplash(startup.StartupSplash):
+        def __init__(self, app):
+            super().__init__(app)
+            self.waypoint.connect(milestones.append)
+
+    startup.StartupSplash = SmokeSplash
 
     class SmokeWindow(window.SpectrumWindow):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
+            self.started_series = False
             self.smoke_timer = QTimer(self)
             self.smoke_timer.setInterval(40)
             self.smoke_timer.timeout.connect(self._record_frame)
@@ -33,15 +44,22 @@ def _smoke(report: Path) -> int:
         def _timeout(self):
             if self.smoke_timer.isActive():
                 self.smoke_timer.stop()
-                report.write_text(json.dumps({"error": "No live demo frame arrived."}), encoding="utf-8")
+                report.write_text(json.dumps({"error": "Demo startup or one-click recording timed out."}), encoding="utf-8")
                 self.close()
 
         def _record_frame(self):
             frame = self.plot.latest
             if frame is None or not self.isVisible() or any(
-                isinstance(widget, StartupSplash) and widget.isVisible()
+                isinstance(widget, SmokeSplash) and widget.isVisible()
                 for widget in QApplication.topLevelWidgets()
             ):
+                return
+            if not self.started_series:
+                self.started_series = True
+                if self.repeat_button.text() == "Start measurements":
+                    self.repeat_button.click()
+                return
+            if self.capturing:
                 return
             self.smoke_timer.stop()
             try:
@@ -59,7 +77,23 @@ def _smoke(report: Path) -> int:
                 path.is_relative_to(bundle) for path in [native, *hardware_paths]
             )
             backend, *_ = _usb_backend()
+            if self.last_saved is None:
+                raise RuntimeError("The demo did not save a spectrum.")
+            folder = self.last_saved.raw.parent
+            with (folder / "Series_summary.csv").open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            consecutive = all(
+                int(row["sequence"]) == i and float(row["minimum_interval_s"]) == 0
+                and int(row["integration_time_us"]) == frame.integration_us
+                and (folder / row["details_file"]).is_file()
+                and all((folder / row[key]).read_bytes().startswith(b"Wavelength (nm),Amplitude\r\n")
+                        for key in ("raw_file", "corrected_file"))
+                for i, row in enumerate(rows, 1)
+            )
             return {
+                "splash_stages_painted": milestones,
+                "one_click_spectra": len(rows),
+                "consecutive_pairs": consecutive,
                 "name": APP_NAME,
                 "version": __version__,
                 "title": self.windowTitle(),
